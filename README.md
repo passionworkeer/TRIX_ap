@@ -1,340 +1,86 @@
 # TRIX 3D Companion
 
-> **项目状态（2026-09-21）：公开归档。** 本项目作为 Web、iOS 与桌面端 AI 伴侣的历史工程案例保留，停止主动维护。不再接收本仓库的 Issue 或 Pull Request，也不承诺功能更新与依赖兼容性修复；欢迎 fork 后继续开发。
+TRIX 把聊天伴侣、专注自习和创作画布放在同一个工程里。Web、iOS 和桌面客户端可以在各自的会话中连接 OpenClaw。理解这个项目最好的起点，是观察一条消息在断网、重连和切换账号之后，怎样回到正确的人和设备。
 
-> 三端一体的 AI 伴侣 — OpenClaw 原生插件 + 多模态实时收发 + 自习室学习陪伴
+> 2026-09-21 归档。这里保存工程原型和后续复现修订，仓库只读。请在自己的 fork 中维护，参阅[贡献指南](CONTRIBUTING.md)和[安全说明](SECURITY.md)。
 
-## 归档复现说明
+## 选一条体验路径
 
-归档后的维护涵盖 Web 与 iOS 聊天、学习房间、离线队列、Canvas 本地运行时和桌面端网关。下文的三端功能表记录原型设计，实际覆盖范围见[本地验证指南](docs/ARCHIVE_VERIFICATION.md)。其中 WebSocket 和历史消息测试使用合成账号与隔离插件实例，OpenClaw 插件和 Canvas 的服务测试在本机运行。iOS 真机、桌面安装包和外部服务需另行验证。
+| 想观察什么 | 从哪里开始 | 需要准备 |
+| --- | --- | --- |
+| 断线重连时，旧账号的历史会不会盖住新聊天 | 下方会话测试 | Node.js 与 npm，无需账号 |
+| 两个客户端能否进入同一个自习室 | [配对流程](docs/guides/PAIRING.md)和[房间验证](docs/ARCHIVE_VERIFICATION.md) | 自有隔离服务与两个测试账号 |
+| 拖动节点、连线、预览、保存及切换画布 | [本地浏览器验证](docs/ARCHIVE_VERIFICATION.md) | Chromium、SQLite 驱动及媒体工具 |
+| 查看 Windows 桌面浮窗、托盘和网关管理的实现 | [Electron 主进程](desktop/src/main/)与[桌面架构](docs/desktop/DESKTOP_ARCHITECTURE.md) | 本地运行还需要 Electron |
+| 研究 iOS 消息合并和房间计时 | [客户端工程](ios/TRIX3DCompanion/)与[测试](ios/TRIX3DCompanion/Tests/) | 完整客户端需要 macOS 与 Xcode |
 
----
+## 先跑一次无账号的聊天测试
 
-## 核心亮点
-
-### OpenClaw 进程内插件
-
-`trix-openclaw-native` 是 OpenClaw Gateway 的**进程内 Channel 插件**，AI Agent 与 Gateway 共用同一进程，无 HTTP 中继延迟。
-
-```
-OpenClaw Gateway (port 18789)
-└── trix-native plugin（进程内运行）
-       ├── startAccount() ← 永远不返回（返回 = 通道停止 = 重启循环）
-       └── 处理：文字 / 图片 / 语音 / TTS / 文件
-```
-
-### 多模态实时收发
-
-| 模态 | 支持 |
-|------|------|
-| 文字聊天 + AI 流式回复 | ✅ |
-| 图片（拍照 / 相册 / AI 图片理解）| ✅ |
-| 语音录制 + Edge TTS 合成 | ✅ |
-| Emoji 贴纸 + Reaction | ✅ |
-| 文件附件（Aliyun OSS）| ✅ |
-| 位置共享（Leaflet / MapKit）| ✅ |
-
-### 历史三端功能表
-
-| | Web | iOS | Desktop |
-|-|------|-----|---------|
-| 路由/页面 | 19 路由 | 全页面覆盖 | LuminaLayout |
-| 配对 | 扫码 + 链接 | 扫码 | IPC + Float 窗口 |
-| 特色 | 双主题 + 浮窗 | APNs + StoreKit 2 | 系统托盘 + 进程管理 |
-
----
-
-## 技术架构
-
-```
-Web / iOS / Desktop
-        │
-        ▼  WebSocket + REST + QR 配对
-  https://trix.love
-        │
-        ▼
-  OpenClaw Gateway (18789)
-        │
-        └── trix-openclaw-native Plugin（进程内）
-                    │
-                    ▼
-            Supabase（Auth · Database · Storage · Realtime）
-
-  关键端口：Web Dev 5173 / Gateway 18789 / TRIX Native 8788
-```
-
-### 配对协议（唯一真相来源）
-```
-QR 格式：http://host/pair?code=XXX&secret=YYY&accountId=ZZZ
-有效期 1 小时，轮询间隔 7 秒，三端通用
-```
-
----
-
-## Web 端 — `src/`
-
-### 技术栈
-React 19.2.4 + Vite 6.2 + Tailwind CSS 4.2 + TypeScript 5.8.2 · Supabase（Auth + Realtime + Storage）· React Router 7（HashRouter）· Framer Motion 12 · i18next · electron-store + electron-log
-
-### 页面路由（19 个）
-
-| 路由 | 页面 | 功能说明 |
-|------|------|---------|
-| `#/login` | 登录 | Supabase Auth 认证 |
-| `#/register` | 注册 | Supabase Auth 注册 |
-| `#/` | 首页 | Dashboard + AI 气泡 |
-| `#/chat` | 好友列表 | 聊天入口 |
-| `#/chat/:friendId` | 聊天详情 | 消息历史 + 多模态输入 |
-| `#/study` | 自习室 | 计时器 + 学习记录 + 成就 |
-| `#/study/timer` | 学习计时 | 专注计时模式 |
-| `#/snapshot` `#/snapshot/result` | 拍照快照 | AI 相册 + 截图 |
-| `#/profile` | 个人主页 | 头像 + 成就面板 + 统计 |
-| `#/profile/:userId` | 用户主页 | 查看他人主页 |
-| `#/pairing` | 设备配对 | 配对引导 |
-| `#/qr-pairing` | 二维码配对 | 扫码配对 |
-| `#/map` `#/snapmap` | 社交地图 | Leaflet 好友打卡地图（`/snapmap` → `/map` 重定向）|
-| `#/diagnostic` | 诊断工具 | 服务状态调试 |
-| `#/diagnostic-advanced` | 高级诊断 | 深度调试 |
-| `#/points-mall` | 积分商城 | 虚拟货币商店 |
-| `#/wardrobe` | 虚拟衣橱 | Avatar 装扮 |
-
-### 设计系统 — 双主题
-
-**Lumina（亮色）** — 温暖精准，适合社交聊天、自习、拍照等日常场景
-- 背景 `#f7f9fb` · 卡片 `#ffffff` · 主色 `#630ed4` · 强调 `#6366f1`
-
-**Monolith Noir（暗色）** — 数字建筑美学，适合仪表盘、渠道管理、系统设置
-- 背景 `#131313` · 深度分层 `#0e0e0e`–`#353534` · 主色 `#ffffff`
-
-### 特色功能
-- **Float 浮窗**：桌面置顶迷你伴侣窗口，支持通知预览 + 快捷回复
-- **AI 分布地图**：MapPage 可视化 AI Agent 地理分布
-- **表情选择器**：最近使用 + 分类搜索导航
-- **百度地图**：位置服务集成
-- **阿里云 OSS**：文件上传 + CDN 分发
-- **双主题切换**：Lumina ↔ Monolith Noir 随时切换
-
----
-
-## iOS 端 — `ios/TRIX3DCompanion/`
-
-### 技术栈
-Swift 5.9 + SwiftUI + MVVM（Combine）· Alamofire（REST）+ Starscream（WebSocket）· SQLite.swift + Keychain · MapKit · AVFoundation · StoreKit 2 · APNs
-
-### 核心页面
-- **Home**：首页 Dashboard
-- **Chat / Study / Profile**：与 Web 功能对齐
-- **QRScannerView**：原生 QR 码扫描（支持 URL 格式）
-- **ClawbotChannelService**：配对服务，MVVM 架构
-
-### 特色功能
-- **StoreKit 2**：应用内购集成
-- **APNs 推送**：苹果系统级通知
-- **SSL Pinning**：网络请求安全加固
-- **请求去重**：自动重试 + 网络抖动处理
-- **原生 MapKit**：iOS 系统地图，无缝系统集成
-
----
-
-## Desktop 端 — `desktop/`
-
-### 技术栈
-Electron 33.4 + React 19（渲染进程）+ Node.js（主进程）+ electron-builder（NSIS）
-
-### 多窗口架构
-- **主窗口**：完整应用界面，LuminaLayout 路由系统
-- **Float 浮窗**（220×320）：置顶迷你伴侣，通知预览，快捷回复Reaction
-- **诊断窗口**（可选）：Gateway 日志实时查看
-
-### IPC 系统 — 62 个处理器
-
-| 分类 | 指令 |
-|------|------|
-| **Gateway** | `start` / `stop` / `status` / `getLog` — 启停 + 状态 + 日志 |
-| **Auth** | `signIn` / `signUp` / `signOut` / `getSession` — Supabase IPC 直调 |
-| **Channels** | `list` / `start` / `stop` / `send` — 渠道生命周期 |
-| **System** | `info`（CPU/内存/OS）/ `disk`（磁盘）/ `checkPackages`（检测已装应用）|
-| **State** | `read` / `write` — electron-store JSON 持久化 |
-
-### 特色功能
-- **系统托盘**：最小化到托盘 + 右键菜单 + 通知预览 + 快捷回复
-- **Gateway 生命周期 UI**：Settings 页面直接启停 Gateway，实时日志
-- **进程管理**：CPU、内存、磁盘、运行中进程列表
-- **程序化图标生成**：无外部图标文件依赖
-- **NSIS 安装包**：Windows 一键安装 + 便携 exe 双输出
-
----
-
-## 自习室 — 核心场景
-
-自习室是 TRIX Companion 的**核心学习场景**，三端均有完整实现。
-
-### 功能矩阵
-
-| 功能 | Web | iOS | Desktop |
-|------|-----|-----|--------|
-| 番茄钟计时 | ✅ | ✅ | ✅ |
-| 自由计时 | ✅ | ✅ | ✅ |
-| 学习记录（入库）| ✅ | ✅ | ✅ |
-| 今日/本周/总计统计 | ✅ | ✅ | ✅ |
-| 排行榜 | ✅ | ✅ | — |
-| AI 陪伴边学边聊 | ✅ | ✅ | ✅ |
-| 成就关联解锁 | ✅ | ✅ | ✅ |
-
-### 学习数据流
-
-```
-用户开始学习
-     │
-     ▼
-studySessionService.startSession()
-     │
-     ├── Supabase: INSERT study_sessions（开始时间 + 目标时长）
-     ├── TRIX Native: 通知配对设备「用户正在学习」
-     └── 启动计时器
-          │
-          ├── 每分钟 UPDATE 学习时长
-          ├── TRIX Native: 同步学习状态到 AI 伴侣
-          └── 计时结束 → INSERT 完整记录 → achievementService 检查成就
-```
-
-### 成就系统
-
-17+ 成就，支持稀有度分级（普通 / 稀有 / 史诗 / 传说），动画进度条实时展示解锁进度。
-
----
-
-## 功能详情
-
-### 通用功能（三端均有）
-
-| 功能 | 说明 |
-|------|------|
-| **AI 聊天** | 多模态实时对话，AI 伴侣人格，流式回复 |
-| **自习室** | 番茄钟计时、学习记录统计、成就关联 |
-| **拍照快照** | 拍照 + 相册管理，AI 图片理解 |
-| **成就系统** | 17+ 成就，稀有度分级，动画进度条 |
-| **社交地图** | 好友打卡位置，Leaflet（Web）/ MapKit（iOS）|
-| **设备配对** | QR 码 + URL 链接，Web/iOS/Desktop 三端互配 |
-| **积分商城** | 虚拟货币系统，积分获取与消费 |
-| **虚拟衣橱** | Avatar 个性化装扮 |
-| **通知推送** | 实时消息推送（三端均支持）|
-| **好友系统** | 好友申请、列表、管理 |
-| **日程管理** | 日程安排与提醒 |
-| **待办清单** | Todo 管理 |
-
-### Web 专属功能
-- Float 浮窗（桌面置顶伴侣）、AI 分布地图、双主题切换、表情选择器、百度地图集成、服务端媒体上传、诊断工具页
-
-### iOS 专属功能
-- StoreKit 2 应用内购、APNs 系统推送、SSL Pinning、请求去重重试
-
-### Desktop 专属功能
-- 系统托盘（最小化/右键菜单）、Gateway 生命周期管理（启停日志）、进程管理（CPU/内存/磁盘）、包管理器、NSIS 安装包
-
----
-
-## 服务层 — `src/services/`
-
-| 服务 | 职责 |
-|------|------|
-| `TrixNativeChannelClient.ts` | 核心：WebSocket + REST API 客户端 |
-| `chatService.ts` | 聊天消息与对话 |
-| `friendService.ts` | 好友管理与申请 |
-| `achievementService.ts` | 成就解锁与进度查询 |
-| `pointsService.ts` | 积分货币操作 |
-| `studySessionService.ts` | 学习会话记录与统计 |
-| `locationService.ts` | 好友位置追踪 |
-| `baiduMapService.ts` | 百度地图集成 |
-| `uploadService.ts` | 文件上传处理 |
-| `serverOssUploadService.ts` | 服务端上传入口 |
-| `ttsService.ts` | Edge TTS 语音合成 |
-| `notificationService.ts` | 推送通知管理 |
-| `scheduleService.ts` | 日程管理 |
-| `todoService.ts` | 待办清单 |
-| `sessionService.ts` | Auth 会话管理 |
-| `StorageService.ts` | 本地存储抽象 |
-
----
-
-## 快速开始
+在干净目录中使用 Node.js 22.12+ 的 22.x 和 npm 10。首次安装需要联网。以下示例适用于 Bash。
 
 ```bash
 git clone https://github.com/passionworkeer/TRIX_ap.git
 cd TRIX_ap
-npm ci
-npm ci --prefix desktop     # 仅桌面开发需要
-cp .env.example .env.local  # 仅填写自己测试环境的配置
-
-npm run dev -- --host 127.0.0.1
-npm run dev:desktop
-# iOS: open ios/TRIX3DCompanion/TRIX3DCompanion.xcodeproj
+npm ci --ignore-scripts
+npm run test:run -- src/services/TrixNativeChannelClient.session-switch.test.ts src/contexts/ClawbotChannelContext.replyLifecycle.test.tsx src/services/messageQueueService.test.ts --pool=forks --maxWorkers=1 --no-file-parallelism
 ```
 
-### 项目结构
+这些测试分别模拟会话切换、回执交错和离线重试。读结果时可以从三个问题入手。
 
+1. **连接属于谁？** 同一会话的并发连接共用一次握手。切换账号后，旧请求即使成功返回，也不能覆盖当前会话。历史请求超时后，实时连接仍可继续工作。
+2. **屏幕上该有几条消息？** 本地回显、服务端确认和历史记录可能乱序到达。Web 按用户端消息 ID 合并，最近 500 条用于展示。用户消息的回显不能触发机器人回复的朗读。
+3. **谁负责重试？** 聊天页直接等待发送结果，失败时保护草稿。单独的队列服务只向原账号和对应通道重试。旧队列中缺少发送目标的消息不会自动补发，请先人工确认收件人和内容。
+
+## 从界面走到服务
+
+```text
+Web (React)          iOS (SwiftUI)          Desktop (Electron)
+     │                     │                        │
+     └──────────── 配对、HTTP 与 WebSocket ──────────┘
+                           │
+           OpenClaw Gateway 内的 trix-native 通道
+
+账号与业务数据     Supabase Auth / Database / Storage / Realtime
+本地画布           Canvas Service → SQLite、媒体文件、导出任务
 ```
-src/                    # Web（React 19，19 个路由页面）
-desktop/src/main/       # Electron 主进程（IPC 62 处理器 + tray + float）
-desktop/src/renderer/   # Electron 渲染进程（Desktop 专属页面）
-ios/TRIX3DCompanion/    # iOS（SwiftUI + MVVM + SQLite.swift）
-packages/
-├── trix-openclaw-native/   # ⭐ OpenClaw 原生 Channel 插件
-└── trix-canvas-service/    # TRIX Canvas AI 生成服务
-skills/trix-canvas-skill/   # Canvas 工具与打包运行时
-database/               # Supabase Schema
-tests/smoke/            # Node.js 冒烟测试
-tests/e2e/              # Playwright E2E（Web + Desktop 双模式）
-docs/                   # 50+ 架构文档
-```
 
----
+[原生通道](packages/trix-openclaw-native/)随 Gateway 进程运行。配对时客户端从链接或二维码取得连接所需的字段。历史协议见[通道设计](docs/TRIX_NATIVE_CHANNEL.md)，修改协议时还要检查当前插件和各客户端的解析代码。画布有独立的数据目录与生成服务配置。
 
-## 核心规则
+### Web 与桌面
 
-| 规则 | 原因 |
-|------|------|
-| Desktop 用 `loadFile()` 不 `loadURL()` | asar 打包兼容性 |
-| Desktop 用 `app.getPath('userData')` 不 `process.cwd()` | 打包后路径正确 |
-| `startAccount()` 永远不返回 | 返回 = 通道停止 = 重启循环 |
-| 通道 ID 用方括号 `['trix-native']` | 连字符键名语法 |
-
----
-
-## 测试与本地构建
-
-Node.js 22、npm 10、Python 3、FFmpeg 和 FFprobe 的准备步骤，以及各测试套件的边界见[本地验证指南](docs/ARCHIVE_VERIFICATION.md)。
+先查看[配置样例](.env.example)，只在本地文件中填写自己控制的测试地址。核对 Supabase 项目及公开匿名键、原生通道的服务地址和客户端可达地址。浏览器能读到 `VITE_` 配置，服务端密钥不得放在这里。以下命令均从仓库根目录单独运行。
 
 ```bash
-npm run type-check
-npm run lint
-npm run test:run -- --pool=forks --maxWorkers=1 --no-file-parallelism
-npm run test:smoke
-npm run test:server
-npm run build
-npm run build:desktop
+cp -n .env.example .env.local
+npm run dev -- --host 127.0.0.1
 ```
 
-`build:desktop` 产出 Electron 主进程、预加载与渲染进程的构建文件。浏览器 E2E、桌面安装包、签名发布和线上部署均为独立步骤。
+打开终端显示的本地地址。页面加载仅说明开发服务器已启动。登录、配对、对象存储、地图和语音仍取决于各自的服务。组件可从 [Web 架构](docs/architecture/WEB_ARCHITECTURE.md)、[Lumina](docs/ui/LUMINA_DESIGN.md) 与 [Monolith Noir](docs/ui/DESIGN.md) 两套界面设计开始阅读。
 
----
+要打开桌面客户端，在干净的开发副本正常安装依赖，允许 Electron 下载二进制。仅做静态检查与构建时使用[验证指南](docs/ARCHIVE_VERIFICATION.md)里的免下载方式。
 
-## 文档
+```bash
+npm ci
+npm ci --prefix desktop
+npm run dev:desktop
+```
 
-| 文档 | 说明 |
-|------|------|
-| `docs/TRIX_NATIVE_CHANNEL.md` | ⭐ 配对协议唯一真相来源 |
-| `docs/architecture/WEB_ARCHITECTURE.md` | Web 架构 + 服务层 |
-| `docs/architecture/DESKTOP_ARCHITECTURE.md` | Electron 架构 + IPC 完整 API |
-| `docs/architecture/IOS_ARCHITECTURE.md` | iOS MVVM 架构 |
-| `docs/ui/LUMINA_DESIGN.md` | Lumina 亮色主题 |
-| `docs/ui/DESIGN.md` | Monolith Noir 暗色主题 |
-| `docs/guides/PAIRING.md` | 三端配对指南 |
-| `docs/guides/DEPLOYMENT.md` | 部署指南 |
-| `docs/INDEX.md` | 完整文档索引 |
+### iOS 与自习室
 
----
+在 Xcode 中打开 [TRIX3DCompanion.xcodeproj](ios/TRIX3DCompanion/TRIX3DCompanion.xcodeproj/)，先看 [iOS 架构](docs/ios/IOS_ARCHITECTURE.md)。两个临时账号登录并配对至同一插件后，由 A 创建房间、B 加入，核对专注时长，再由 A 暂停和结束，最后依次退出。房间状态和个人学习历史分开保存，历史写入失败时先确认房间当前状态。
 
-## License
+旧房间码为六位字母数字，新码为 `ROOM_` 后接十二位十六进制字符。请保留完整前缀。若列表没有预期房间，先核实两个账号连接的是同一插件，且当前登录身份与配对会话一致。
 
-历史 README 标注为 MIT。当前仓库根目录缺少对应的 LICENSE 正文，归档维护保留原声明，未补写授权条款。
+### Canvas 与旧数据
+
+[主服务](packages/trix-canvas-service/)和[技能随附运行时](skills/trix-canvas-skill/assets/canvas-service/)都使用 SQLite。第一次运行请设置全新的 `CANVAS_DATA_DIR` 与 `CANVAS_EXPORT_DIR`。只想验证画布交互时，优先用合成媒体和模拟上游的浏览器测试。
+
+**有旧项目时先停服并备份整个运行目录。** 数据库和媒体可能曾在不同位置。旧 JSON 不会自动导入，请按[离线升级步骤](packages/trix-canvas-service/README.md)在另一份工作副本上迁移，已有 SQLite 的目录无需执行 JSON 导入。启动可能恢复历史导出并请求上游，离线核对时保持服务关闭。
+
+## 如何判断验证范围
+
+[分层验证手册](docs/ARCHIVE_VERIFICATION.md)列出 Web、插件、Electron、Canvas 两份运行时与 iOS 的独立命令。[文档索引](docs/INDEX.md)中的设计稿和[历史部署说明](docs/guides/DEPLOYMENT.md)保留了当时的环境假设。
+
+本归档的复现覆盖本地测试、合成账号间的房间操作、Chromium 画布交互和 Swift 模型测试。尚未验证完整 Xcode 构建、真机权限与通知、桌面安装包签名或线上模型效果。
+
+历史 README 标注 MIT，根目录未包含相应 LICENSE 正文。这里保留原声明，未补写授权条款。
