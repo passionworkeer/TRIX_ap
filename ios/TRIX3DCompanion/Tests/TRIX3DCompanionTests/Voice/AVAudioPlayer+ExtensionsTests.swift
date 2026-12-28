@@ -102,7 +102,7 @@ final class AVAudioPlayer_ExtensionsTests: XCTestCase {
     // MARK: - Duration Formatting Tests
 
     func testDurationFormatting() {
-        let testCases: (TimeInterval, String)[] = [
+        let testCases: [(TimeInterval, String)] = [
             (0, "0:00"),
             (5, "0:05"),
             (10, "0:10"),

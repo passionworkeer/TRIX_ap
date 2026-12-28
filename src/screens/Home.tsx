@@ -1,6 +1,8 @@
-import React, { Suspense, lazy, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { AppRoutes } from '../types';
+import { useAuth } from '../contexts/AuthContext';
+import { nativeDraftKey } from '../features/chat/utils/nativeDraftKey';
 import { useClawbotChannel } from '../contexts/ClawbotChannelContext';
 import { useNotification } from '../hooks/useNotification';
 import { logger } from '../utils/logger';
@@ -70,6 +72,15 @@ const Home: React.FC<HomeProps> = ({ isUIVisible, onToggleUI, devVideoSource: _d
   const [showTodo, setShowTodo] = useState(false);
   const [showSchedule, setShowSchedule] = useState(false);
   const [showLocation, setShowLocation] = useState(false);
+  const { user } = useAuth();
+  const locationScope = isClawbotPaired ? nativeDraftKey(user?.id) : null;
+  const locationRevision = useRef(0);
+  const sharingLocation = useRef<number | null>(null);
+  useEffect(() => {
+    setShowLocation(false);
+    return () => { locationRevision.current++; };
+  }, [locationScope, user?.id]);
+  const activeLocation = locationRevision.current;
 
   // Handle workbench card clicks
   const handleWorkbenchCardClick = (itemId: string) => {
@@ -174,22 +185,28 @@ const Home: React.FC<HomeProps> = ({ isUIVisible, onToggleUI, devVideoSource: _d
         <Suspense fallback={<DeferredOverlayFallback />}>
           <LocationPicker
             isOpen={showLocation}
-            onClose={() => setShowLocation(false)}
-            onLocationSelected={(location) => {
-              logger.ui.debug('Selected location:', location);
-
-              if (!isClawbotConnected || !isClawbotPaired) {
+            onClose={() => { locationRevision.current++; setShowLocation(false); }}
+            onLocationSelected={async (location) => {
+              const current = () => locationRevision.current === activeLocation && nativeDraftKey(user?.id) === locationScope;
+              if (!current() || sharingLocation.current === activeLocation) return;
+              if (!isClawbotConnected || !isClawbotPaired || !locationScope) {
                 showWarning(PAIRING_REQUIRED_TOAST_MESSAGE, { ...PAIRING_REQUIRED_TOAST_OPTIONS });
                 return;
               }
 
+              sharingLocation.current = activeLocation;
               try {
-                sendMessage(`📍 分享位置: ${location.name}\n纬度: ${location.latitude}, 经度: ${location.longitude}`, 'text');
+                await sendMessage(`📍 分享位置: ${location.name}\n纬度: ${location.latitude}, 经度: ${location.longitude}`, 'text');
+                if (!current()) return;
+                locationRevision.current++;
                 showSuccess('位置消息已发送');
                 setShowLocation(false);
               } catch (error) {
+                if (!current()) return;
                 showWarning('发送位置消息失败，请稍后重试');
                 logger.ui.error('Failed to send location message:', error);
+              } finally {
+                if (sharingLocation.current === activeLocation) sharingLocation.current = null;
               }
             }}
           />

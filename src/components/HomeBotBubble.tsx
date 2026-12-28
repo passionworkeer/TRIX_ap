@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState, useCallback, useRef } from 'react'
 import { motion, AnimatePresence } from 'framer-motion';
 import { Sparkles, Send, Mic, X, Volume2, VolumeX } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { nativeDraftKey } from '../features/chat/utils/nativeDraftKey';
 import { useAuth } from '../contexts/AuthContext';
 import { useClawbotChannel } from '../contexts/ClawbotChannelContext';
 import { useSpeechToText } from '../hooks/useSpeechToText';
@@ -29,6 +30,19 @@ const TypingIndicator: React.FC = () => (
 );
 
 const HomeBotBubble: React.FC<HomeBotBubbleProps> = () => {
+  const { user } = useAuth();
+  const { isPaired } = useClawbotChannel();
+  const scope = isPaired ? nativeDraftKey(user?.id) : null;
+  return <Bubble key={JSON.stringify([user?.id, scope])} scope={scope} ownerId={user?.id} />;
+};
+
+const Bubble: React.FC<{ scope: string | null; ownerId?: string }> = ({ scope, ownerId }) => {
+  const active = useRef(false);
+  const editRevision = useRef(0);
+  useEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
   const { profile } = useAuth();
   const { t } = useTranslation();
   const { showError } = useNotification();
@@ -60,6 +74,7 @@ const HomeBotBubble: React.FC<HomeBotBubbleProps> = () => {
   } = useSpeechToText({
     lang: 'zh-CN',
     onResult: (text) => {
+      editRevision.current++;
       setInputText((prev) => prev + text);
     },
     onError: (error) => {
@@ -85,6 +100,7 @@ const HomeBotBubble: React.FC<HomeBotBubbleProps> = () => {
   // 语音识别结果同步到输入框
   useEffect(() => {
     if (transcript) {
+      editRevision.current++;
       setInputText(transcript);
     }
   }, [transcript]);
@@ -94,6 +110,12 @@ const HomeBotBubble: React.FC<HomeBotBubbleProps> = () => {
     const text = inputText.trim();
     if (!text || isSending) return;
 
+    if (!scope || nativeDraftKey(ownerId) !== scope) {
+      showError('请先完成当前账号的配对');
+      return;
+    }
+    const current = () => active.current && nativeDraftKey(ownerId) === scope;
+    const revision = editRevision.current;
     setIsSending(true);
     try {
       // 发送消息前解锁音频，确保 TTS 能播放
@@ -104,21 +126,24 @@ const HomeBotBubble: React.FC<HomeBotBubbleProps> = () => {
         logger.debug('HomeBotBubble', 'Audio context unlock failed:', error);
       }
 
+      if (!current()) return;
       await sendMessage(text, 'text');
+      if (!current() || editRevision.current !== revision) return;
       setInputText('');
       setIsExpanded(false); // 发送后立即收起
     } catch (error) {
-      showError('发送消息失败，请重试');
+      if (current()) showError('发送消息失败，请重试');
     } finally {
-      setIsSending(false);
+      if (active.current) setIsSending(false);
     }
-  }, [inputText, isSending, sendMessage, showError]);
+  }, [inputText, isSending, ownerId, scope, sendMessage, showError]);
 
   // 语音按钮处理
   const handleVoicePress = useCallback(() => {
     if (isListening) {
       stopListening();
     } else {
+      editRevision.current++;
       setInputText(''); // 清空之前的输入
       startListening();
     }
@@ -127,7 +152,7 @@ const HomeBotBubble: React.FC<HomeBotBubbleProps> = () => {
   // 处理按键
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
-      if (e.key === 'Enter' && !e.shiftKey) {
+      if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
         e.preventDefault();
         handleSend();
       }
@@ -296,7 +321,7 @@ const HomeBotBubble: React.FC<HomeBotBubbleProps> = () => {
                     ref={inputRef}
                     type="text"
                     value={isListening ? (interimTranscript || inputText) : inputText}
-                    onChange={(e) => setInputText(e.target.value)}
+                    onChange={(e) => { editRevision.current++; setInputText(e.target.value); }}
                     onKeyDown={handleKeyDown}
                     placeholder={isListening ? t('homeBotBubble.listening') : t('homeBotBubble.sendMessage')}
                     className="w-full px-3 py-2 bg-white/10 rounded-full text-white text-sm placeholder-white/40 border border-white/10 focus:outline-none focus:border-white/30"

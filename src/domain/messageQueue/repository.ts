@@ -12,6 +12,9 @@ export interface PendingMessageRepository {
   /** Save or update a pending message */
   save(message: PendingMessage): Promise<void>;
 
+  /** Change only the record we read. Null means absent (insert) or remove (delete). */
+  compareAndSet(id: string, expected: PendingMessage | null, next: PendingMessage | null): Promise<boolean>;
+
   /** Get a single pending message by ID */
   findById(id: string): Promise<PendingMessage | null>;
 

@@ -7,6 +7,7 @@
 
 import * as chatService from '../../services/chatService';
 import type { MessageSendFn } from '../../domain/messageQueue';
+import type { TrixNativeChannelClient } from '../../services/TrixNativeChannelClient';
 
 /**
  * Create a MessageSendFn that delegates to the Supabase chat service.
@@ -16,10 +17,14 @@ export function createSupabaseMessageSendFn(): MessageSendFn {
   return async (params) => {
     const { conversationId, text, messageType, mediaUri, mediaType, mediaSize, mediaMetadata } = params;
 
-    // Extract friendId from conversationId (format: "userId_friendId" or "friendId_userId")
-    // We need the friendId for the chatService API
+    if (params.target?.kind !== 'supabase') throw new Error('缺少好友消息的投递目标');
+    const { userId } = params.target;
+    // Conversation keys sort the UUIDs lexicographically. Either participant
+    // may occupy the first position, and a bare friend ID is also supported.
     const parts = conversationId.split('_');
-    const friendId = parts.length >= 2 ? (parts[1] as string) : conversationId;
+    const friendId = parts.length === 1 ? conversationId
+      : parts.length === 2 && parts.includes(userId) ? parts.find(id => id !== userId) : undefined;
+    if (!friendId || friendId === userId) throw new Error('好友会话不匹配');
 
     if (messageType !== 'text' && mediaUri) {
       const resolvedMediaType = mediaType || 'application/octet-stream';
@@ -34,10 +39,11 @@ export function createSupabaseMessageSendFn(): MessageSendFn {
           uri: mediaUri,
           type: resolvedMediaType,
           size: resolvedMediaSize,
-          category: category as 'image' | 'video' | 'audio' | 'file',
+          category,
           metadata: mediaMetadata,
         },
-        messageType as 'image' | 'video' | 'file' | 'mixed' | 'voice',
+        messageType,
+        userId,
       );
 
       if (!result) {
@@ -46,7 +52,7 @@ export function createSupabaseMessageSendFn(): MessageSendFn {
       return result;
     }
 
-    const result = await chatService.sendMessage(friendId, 'user', text);
+    const result = await chatService.sendMessage(friendId, 'user', text, userId);
     if (!result) {
       throw new Error('发送消息失败');
     }
@@ -58,23 +64,13 @@ export function createSupabaseMessageSendFn(): MessageSendFn {
  * Create a MessageSendFn for the TrixNativeChannel (WebSocket-based).
  * Used for the AI companion chat, not friend chat.
  */
-export function createNativeChannelSendFn(client: {
-  sendMessage: (params: {
-    text: string;
-    contentType?: string;
-    mediaUrl?: string;
-    mediaMimeType?: string;
-    mediaMetadata?: Record<string, unknown>;
-  }) => Promise<string>;
-}): MessageSendFn {
-  return async (params) => {
-    const result = await client.sendMessage({
-      text: params.text,
-      contentType: params.messageType,
-      mediaUrl: params.mediaUri,
-      mediaMimeType: params.mediaType,
-      mediaMetadata: params.mediaMetadata,
-    });
-    return result;
-  };
+export function createNativeChannelSendFn(client: Pick<TrixNativeChannelClient, 'sendMessage'>): MessageSendFn {
+  return (message) => client.sendMessage({
+    text: message.text,
+    contentType: message.messageType,
+    mediaUrl: message.mediaUri,
+    mediaMimeType: message.mediaType,
+    mediaMetadata: message.mediaMetadata,
+    clientMessageId: message.id,
+  });
 }

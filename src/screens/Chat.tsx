@@ -14,6 +14,7 @@ import { logger } from '../utils/logger';
 import type { FriendLatestMessage } from '../config/supabase';
 import { useNotification } from '../hooks/useNotification';
 import { formatRelative } from '../utils/dateFormat';
+import { useAuth } from '../contexts/AuthContext';
 import { useClawbotChannel } from '../contexts/ClawbotChannelContext';
 import { getErrorMessage } from '../utils/errorHandler';
 import { iosIconButtonMotion, iosPressableMotion, iosQuickSpring } from '../utils/iosMotion';
@@ -30,6 +31,11 @@ interface RecommendedUser {
 }
 
 const Chat: React.FC = () => {
+  const { user } = useAuth();
+  return <ChatList key={user?.id} />;
+};
+
+const ChatList: React.FC = () => {
   const navigate = useNavigate();
   const { t } = useTranslation();
   const { showError } = useNotification();

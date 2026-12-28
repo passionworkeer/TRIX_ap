@@ -7,6 +7,7 @@
  *  - concurrent polling
  */
 
+import { PYTHON_EXE } from '../helpers/python.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -18,7 +19,7 @@ const SCRIPT_DIR = resolve(REPO_ROOT, 'skills/trix-canvas-skill/scripts');
 
 /** Run inline Python code and parse the last JSON line of stdout. */
 function runWorkflowPython(code) {
-  const result = spawnSync('D:/python/python.exe', ['-c', code], {
+  const result = spawnSync(PYTHON_EXE, ['-c', code], {
     cwd: REPO_ROOT,
     encoding: 'utf-8',
   });

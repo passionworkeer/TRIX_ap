@@ -11,7 +11,8 @@ const { mockSetFloatWindow, mockGetPreloadPath, mockGetFloatUrl } = vi.hoisted((
 
 vi.mock('electron', () => {
   const mockWindow = {
-    loadFile: vi.fn(),
+    loadFile: vi.fn().mockResolvedValue(undefined),
+    loadURL: vi.fn().mockResolvedValue(undefined),
     once: vi.fn((_event: string, cb: () => void) => cb()),
     on: vi.fn((_event: string, cb: () => void) => cb()),
     show: vi.fn(),
@@ -68,8 +69,17 @@ describe('float-window', () => {
   });
 
   it('loads float HTML from correct path', () => {
-    createFloatWindow();
+    const window = createFloatWindow();
     expect(mockGetFloatUrl).toHaveBeenCalled();
+    expect(window.loadFile).toHaveBeenCalledWith('/mock/float.html');
+    expect(window.loadURL).not.toHaveBeenCalled();
+  });
+
+  it('loads the developer URL without opening a file', () => {
+    mockGetFloatUrl.mockReturnValueOnce('http://127.0.0.1:5173/float.html');
+    const window = createFloatWindow();
+    expect(window.loadURL).toHaveBeenCalledWith('http://127.0.0.1:5173/float.html');
+    expect(window.loadFile).not.toHaveBeenCalled();
   });
 
   it('calls setFloatWindow with the created window', () => {

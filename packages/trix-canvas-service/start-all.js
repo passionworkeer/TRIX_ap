@@ -97,6 +97,7 @@ const proxyEnv = buildChildEnv({
     || 'https://api.apiyi.com',
   AI_API_KEY: proxyApiKey,
   AI_IMAGE_PATH: process.env.AI_IMAGE_PATH || `/v1beta/models/${process.env.AI_IMAGE_MODEL || 'gemini-3.1-flash-image-preview'}:generateContent`,
+  AI_IMAGE_TASK_PATH_TEMPLATE: process.env.AI_IMAGE_TASK_PATH_TEMPLATE || '',
   AI_IMAGE_MODEL: process.env.AI_IMAGE_MODEL || 'gemini-3.1-flash-image-preview',
   AI_VIDEO_PATH: process.env.AI_VIDEO_PATH || '/v1/videos',
   AI_VIDEO_MODEL:

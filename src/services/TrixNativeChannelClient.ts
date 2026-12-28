@@ -414,9 +414,13 @@ async function wait(ms: number): Promise<void> {
   await new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
-class TrixNativeChannelClient {
+export class TrixNativeChannelClient {
   private socket: WebSocket | null = null;
   private socketSessionKey: string | null = null;
+  private socketLifetime: AbortController | null = null;
+  private opening: Promise<void> | null = null;
+  private sessionRevision = 0;
+  private presenceRevision = 0;
   private readonly listeners = new Map<string, Set<EventCallback<unknown>>>();
   private reconnectTimer: number | null = null;
   private reconnectAttempts = 0;
@@ -426,6 +430,8 @@ class TrixNativeChannelClient {
 
   private buildSocketSessionKey(session: StoredSession): string {
     return [
+      session.appUserId,
+      session.accountId,
       session.websocketUrl,
       session.conversationId,
       session.clientId,
@@ -450,6 +456,9 @@ class TrixNativeChannelClient {
     }
 
     if (this.socket === socket) {
+      this.socketLifetime?.abort();
+      this.socketLifetime = null;
+      this.opening = null;
       this.socket = null;
       this.socketSessionKey = null;
     }
@@ -482,7 +491,11 @@ class TrixNativeChannelClient {
   }
 
   setAuthUser(userId: string | null | undefined): void {
-    this.currentAuthUserId = userId?.trim() || null;
+    const nextUser = userId?.trim() || null;
+    if (nextUser === this.currentAuthUserId) return;
+    this.sessionRevision += 1;
+    this.disconnect();
+    this.currentAuthUserId = nextUser;
   }
 
   private readAuthStateFromStorage(): { accessToken: string | null; userId: string | null } {
@@ -855,6 +868,10 @@ class TrixNativeChannelClient {
   clearSession(accountId?: string): void {
     const state = this.readSessionState();
     const resolvedAccountId = normalizeAccountId(accountId ?? state.activeAccountId);
+    if (resolvedAccountId === state.activeAccountId) {
+      this.sessionRevision += 1;
+      this.disconnect();
+    }
     const sessions = { ...state.sessions };
     delete sessions[resolvedAccountId];
     const nextActiveAccountId = sessions[state.activeAccountId]
@@ -885,93 +902,117 @@ class TrixNativeChannelClient {
   async connect(): Promise<void> {
     const session = this.getSession();
     if (!session) {
-      this.socketSessionKey = null;
+      this.disconnect();
       this.emit('disconnected', undefined);
       return;
     }
 
-    const nextSocketSessionKey = this.buildSocketSessionKey(session);
-    if (this.socket && (this.socket.readyState === WebSocket.OPEN || this.socket.readyState === WebSocket.CONNECTING)) {
-      if (this.socketSessionKey === nextSocketSessionKey) {
-        return;
-      }
-      this.disposeSocket(this.socket);
+    const key = this.buildSocketSessionKey(session);
+    if (this.socketSessionKey === key) {
+      if (this.opening) return this.opening;
+      if (this.isConnected()) return;
     }
 
+    this.disposeSocket();
     this.manualDisconnect = false;
-    if (this.reconnectTimer) {
-      window.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-
+    this.cancelRetry();
+    const socket = new WebSocket(
+      `${session.websocketUrl}?role=user&conversationId=${encodeURIComponent(session.conversationId)}&clientId=${encodeURIComponent(session.clientId)}`,
+      buildUserWebSocketProtocols(session),
+    );
+    const lifetime = new AbortController();
+    this.socket = socket;
+    this.socketLifetime = lifetime;
+    this.socketSessionKey = key;
+    const opening = this.openSocket(socket, lifetime.signal);
+    this.opening = opening;
     this.emit('connecting', undefined);
+    try {
+      await opening;
+    } finally {
+      if (this.opening === opening) this.opening = null;
+    }
+  }
 
+  private async openSocket(socket: WebSocket, signal: AbortSignal): Promise<void> {
     await new Promise<void>((resolve, reject) => {
-      const socket = new WebSocket(
-        `${session.websocketUrl}?role=user&conversationId=${encodeURIComponent(session.conversationId)}&clientId=${encodeURIComponent(session.clientId)}`,
-        buildUserWebSocketProtocols(session),
-      );
-      this.socket = socket;
-      this.socketSessionKey = nextSocketSessionKey;
+      const fail = (reason: string) => {
+        if (signal.aborted) return;
+        reject(new Error(reason));
+        this.disposeSocket(socket);
+        this.agentOnline = false;
+        this.emit('disconnected', undefined);
+        if (this.manualDisconnect || this.socket || !this.getSession()) return;
 
+        this.reconnectAttempts += 1;
+        this.reconnectTimer = window.setTimeout(() => {
+          this.reconnectTimer = null;
+          void this.connect().catch((error: unknown) => {
+            if (!this.manualDisconnect && !this.socket) {
+              this.emit('error', { message: error instanceof Error ? error.message : '重连失败' });
+            }
+          });
+        }, Math.min(5000, 1000 * this.reconnectAttempts));
+        this.emit('reconnecting', { attempt: this.reconnectAttempts });
+      };
+
+      const timeout = window.setTimeout(() => fail('连接 TRIX Native Channel 超时'), 15_000);
+      signal.addEventListener('abort', () => {
+        window.clearTimeout(timeout);
+        reject(new Error('连接已取消'));
+      }, { once: true });
       socket.onopen = () => {
-        if (this.socket !== socket) {
-          return;
-        }
+        if (signal.aborted) return;
+        window.clearTimeout(timeout);
         this.reconnectAttempts = 0;
         resolve();
       };
-
-      socket.onerror = () => {
-        if (this.socket !== socket) {
-          return;
-        }
-        reject(new Error('无法连接到 TRIX Native Channel 服务器'));
-      };
-
-      socket.onclose = () => {
-        if (this.socket !== socket) {
-          return;
-        }
-        this.socket = null;
-        this.socketSessionKey = null;
-        this.emit('disconnected', undefined);
-        if (!this.manualDisconnect && this.getSession()) {
-          this.reconnectAttempts += 1;
-          this.emit('reconnecting', { attempt: this.reconnectAttempts });
-          this.reconnectTimer = window.setTimeout(() => {
-            void this.connect().catch((error: unknown) => {
-              this.emit('error', { message: error instanceof Error ? error.message : '重连失败' });
-            });
-          }, Math.min(5000, 1000 * this.reconnectAttempts));
-        }
-      };
-
+      socket.onerror = () => fail('无法连接到 TRIX Native Channel 服务器');
+      socket.onclose = () => fail('TRIX Native Channel 连接已关闭');
       socket.onmessage = (event) => {
-        if (this.socket !== socket) {
-          return;
-        }
-        this.handleSocketMessage(event.data);
+        if (!signal.aborted) this.handleSocketMessage(event.data);
       };
     });
 
+    // Receiving the history snapshot must not delay or disable a live channel.
+    if (!signal.aborted) void this.loadInitialHistory(signal);
+  }
+
+  private async loadInitialHistory(lifetime: AbortSignal): Promise<void> {
+    const request = new AbortController();
+    const cancel = () => request.abort();
+    lifetime.addEventListener('abort', cancel, { once: true });
+    const timeout = window.setTimeout(() => {
+      if (lifetime.aborted) return;
+      request.abort();
+      this.emit('error', { code: 'HISTORY_UNAVAILABLE', message: '加载历史超时，仍可接收新消息' });
+    }, 15_000);
     try {
-      const history = await this.fetchHistory();
-      this.emit('history', history);
-    } catch (error) {
-      this.emit('error', {
-        message: error instanceof Error ? error.message : '加载消息历史失败',
-      });
+      const history = await this.fetchHistory(request.signal);
+      if (!request.signal.aborted) this.emit('history', history);
+    } catch {
+      if (!request.signal.aborted) {
+        this.emit('error', { code: 'HISTORY_UNAVAILABLE', message: '加载消息历史失败' });
+      }
+    } finally {
+      window.clearTimeout(timeout);
+      lifetime.removeEventListener('abort', cancel);
+    }
+  }
+
+  private cancelRetry(): void {
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
     }
   }
 
   disconnect(): void {
     this.manualDisconnect = true;
-    if (this.reconnectTimer) {
-      window.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    this.disposeSocket(this.socket);
+    this.agentOnline = false;
+    this.reconnectAttempts = 0;
+    this.cancelRetry();
+    this.disposeSocket();
   }
 
   private async claimPairing(params: {
@@ -990,7 +1031,9 @@ class TrixNativeChannelClient {
       secret: params.secret,
     };
 
+    const revision = this.sessionRevision;
     const accessToken = await this.getAuthAccessToken();
+    if (revision !== this.sessionRevision) throw new Error('配对已取消');
 
     const runClaim = async (body: typeof requestBody) => {
       const response = await fetch(`${params.serverUrl}/api/pairings/${encodeURIComponent(params.code)}/claim`, {
@@ -1013,6 +1056,7 @@ class TrixNativeChannelClient {
   }
 
   async bindCurrentSessionToAuthUser(): Promise<boolean> {
+    const revision = this.sessionRevision;
     const authUserId = this.currentAuthUserId ?? this.readAuthStateFromStorage().userId;
     if (!authUserId) {
       return false;
@@ -1024,7 +1068,7 @@ class TrixNativeChannelClient {
     }
 
     const accessToken = await this.getAuthAccessToken();
-    if (!accessToken) {
+    if (!accessToken || revision !== this.sessionRevision) {
       return false;
     }
 
@@ -1040,8 +1084,10 @@ class TrixNativeChannelClient {
       }),
     });
 
+    if (revision !== this.sessionRevision) return false;
     if (!response.ok) {
       const errorMessage = await readErrorPayload(response, '绑定当前配对会话失败');
+      if (revision !== this.sessionRevision) return false;
       if (response.status === 403 || response.status === 401) {
         this.clearSession(session.accountId);
       }
@@ -1056,13 +1102,14 @@ class TrixNativeChannelClient {
   }
 
   async restoreSession(accountId?: string, deviceName: string = defaultDeviceName()): Promise<StoredSession | null> {
+    const revision = this.sessionRevision;
     const authUserId = this.currentAuthUserId ?? this.readAuthStateFromStorage().userId;
     if (!authUserId) {
       return null;
     }
 
     const accessToken = await this.getAuthAccessToken();
-    if (!accessToken) {
+    if (!accessToken || revision !== this.sessionRevision) {
       return null;
     }
 
@@ -1089,6 +1136,7 @@ class TrixNativeChannelClient {
     if (response.status === 404) {
       return null;
     }
+    if (revision !== this.sessionRevision) return null;
     if (!response.ok) {
       throw new Error(await readErrorPayload(response, '恢复已配对会话失败'));
     }
@@ -1111,6 +1159,7 @@ class TrixNativeChannelClient {
       pairingCode: payload.pairingCode || payload.pairing?.code,
     };
 
+    if (revision !== this.sessionRevision) return null;
     this.saveSession(restored);
     this.agentOnline = Boolean(payload.agentOnline);
     return restored;
@@ -1123,16 +1172,40 @@ class TrixNativeChannelClient {
       throw new Error('未配置 TRIX Native Server 地址，请先设置 VITE_TRIX_NATIVE_SERVER_URL');
     }
 
-    const clientId = this.getOrCreateClientId();
-    const claim = await this.claimPairing({
-      serverUrl,
-      code,
-      clientId,
-      deviceName,
+    return this.pair({
+      serverUrl, code, deviceName, secret,
       accountId: accountId ? normalizeAccountId(accountId) : undefined,
-      secret,
       fallbackError: '配对失败',
     });
+  }
+
+  async pairWithQR(rawPayload: string, deviceName: string = defaultDeviceName()): Promise<{ success: boolean }> {
+    const parsed = parseQrOrClaimPayload(rawPayload);
+    const serverUrl = normalizeServerUrl(parsed.serverUrl || resolveConfiguredNativeBaseUrl() || this.getSession()?.serverUrl || '');
+    if (!serverUrl) {
+      throw new Error('二维码没有包含服务器地址，且当前环境未配置 VITE_TRIX_NATIVE_SERVER_URL');
+    }
+
+    return this.pair({
+      serverUrl, code: parsed.code, deviceName, accountId: parsed.accountId,
+      secret: parsed.secret, fallbackError: '二维码配对失败',
+    });
+  }
+
+  private async pair(options: {
+    serverUrl: string;
+    code: string;
+    deviceName: string;
+    accountId?: string;
+    secret?: string;
+    fallbackError: string;
+  }): Promise<{ success: boolean }> {
+    const { serverUrl, deviceName } = options;
+    const clientId = this.getOrCreateClientId();
+    const revision = ++this.sessionRevision;
+    const claim = await this.claimPairing({ ...options, clientId });
+    if (revision !== this.sessionRevision) throw new Error('配对已取消');
+    this.disconnect();
     const finalServerUrl = claim.serverUrl || serverUrl;
     this.saveSession({
       accountId: normalizeAccountId(claim.accountId),
@@ -1147,46 +1220,11 @@ class TrixNativeChannelClient {
     await this.bindCurrentSessionToAuthUser().catch((error) => {
       logger.clawbot.warn('[TrixNative] failed to bind paired session to auth user', error);
     });
+    if (revision !== this.sessionRevision) throw new Error('配对已取消');
     this.emit('pairing_success', { deviceId: clientId, deviceName });
     this.agentOnline = Boolean(claim.agentOnline);
     await this.connect();
-    return { success: true };
-  }
-
-  async pairWithQR(rawPayload: string, deviceName: string = defaultDeviceName()): Promise<{ success: boolean }> {
-    const parsed = parseQrOrClaimPayload(rawPayload);
-    const serverUrl = normalizeServerUrl(parsed.serverUrl || resolveConfiguredNativeBaseUrl() || this.getSession()?.serverUrl || '');
-    if (!serverUrl) {
-      throw new Error('二维码没有包含服务器地址，且当前环境未配置 VITE_TRIX_NATIVE_SERVER_URL');
-    }
-
-    const clientId = this.getOrCreateClientId();
-    const claim = await this.claimPairing({
-      serverUrl,
-      code: parsed.code,
-      clientId,
-      deviceName,
-      accountId: parsed.accountId,
-      secret: parsed.secret,
-      fallbackError: '二维码配对失败',
-    });
-    const finalServerUrl = claim.serverUrl || serverUrl;
-    this.saveSession({
-      accountId: normalizeAccountId(claim.accountId),
-      serverUrl: finalServerUrl,
-      websocketUrl: resolveWebSocketUrl(claim.websocketUrl, finalServerUrl),
-      conversationId: claim.conversationId,
-      clientToken: claim.clientToken,
-      clientId,
-      deviceName,
-      pairingCode: claim.pairing.code,
-    });
-    await this.bindCurrentSessionToAuthUser().catch((error) => {
-      logger.clawbot.warn('[TrixNative] failed to bind QR paired session to auth user', error);
-    });
-    this.emit('pairing_success', { deviceId: clientId, deviceName });
-    this.agentOnline = Boolean(claim.agentOnline);
-    await this.connect();
+    if (revision !== this.sessionRevision) throw new Error('配对已取消');
     return { success: true };
   }
 
@@ -1199,9 +1237,12 @@ class TrixNativeChannelClient {
     };
   }
 
-  async fetchHistory(): Promise<ClawbotChannelMessage[]> {
+  async fetchHistory(signal?: AbortSignal): Promise<ClawbotChannelMessage[]> {
     const session = this.requireSession();
+    const presenceRevision = this.presenceRevision;
+    const revision = this.sessionRevision;
     const response = await fetch(`${session.serverUrl}/api/conversations/${encodeURIComponent(session.conversationId)}/messages`, {
+      signal,
       headers: {
         'x-trix-client-token': session.clientToken,
       },
@@ -1210,8 +1251,11 @@ class TrixNativeChannelClient {
       throw new Error('加载消息历史失败');
     }
     const payload = await response.json() as ConversationMessagesResponse;
-    this.agentOnline = Boolean(payload.agentOnline);
-    return payload.messages.map((message) => mapServerMessage(message));
+    if (signal?.aborted || revision !== this.sessionRevision) return [];
+    if (presenceRevision === this.presenceRevision && typeof payload.agentOnline === 'boolean') {
+      this.agentOnline = payload.agentOnline;
+    }
+    return payload.messages.map(mapServerMessage);
   }
 
   async createStudyRoom(params: {
@@ -1416,8 +1460,10 @@ class TrixNativeChannelClient {
     clientMessageId?: string;
   }): Promise<string> {
     const session = this.requireSession();
-    if (!this.isConnected()) {
+    const key = this.buildSocketSessionKey(session);
+    if (!this.isConnected() || this.socketSessionKey !== key) {
       await this.connect();
+      if (!this.isConnected() || this.socketSessionKey !== key) throw new Error('会话已变更，请重试');
     }
 
     const uploadedAttachmentIds: string[] = [];
@@ -1543,6 +1589,7 @@ class TrixNativeChannelClient {
       };
 
       if (envelope.type === 'connected') {
+        this.presenceRevision += 1;
         const payload = envelope.payload as { agentOnline?: boolean } | undefined;
         this.agentOnline = Boolean(payload?.agentOnline);
         this.emit('connected', { agentOnline: this.agentOnline });
@@ -1557,6 +1604,7 @@ class TrixNativeChannelClient {
       }
 
       if (envelope.type === 'agent.status') {
+        this.presenceRevision += 1;
         const payload = envelope.payload as { online?: boolean } | undefined;
         const isOnline = Boolean(payload?.online);
         this.agentOnline = isOnline;

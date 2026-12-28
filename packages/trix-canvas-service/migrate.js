@@ -1,201 +1,261 @@
-import { readFileSync, readdirSync, existsSync } from 'fs';
-import { join, resolve } from 'path';
-import db from './db.js';
+// Offline migration only. Run against a disposable copy of a complete backup.
+// The service still reads blobs and export jobs directly from that directory.
+import {
+  linkSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync,
+} from 'node:fs';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 
-const DATA_ROOT = resolve(process.env.CANVAS_DATA_DIR || './data');
+const usage = 'Usage: node migrate.js --backup-dir <offline-copy-of-canvas-data>';
+const tables = ['projects', 'nodes', 'edges', 'files', 'sessions'];
+const references = {
+  nodes: { parent_node_id: 'nodes', file_id: 'files', session_id: 'sessions' },
+  edges: { source_node_id: 'nodes', target_node_id: 'nodes' },
+  files: { node_id: 'nodes' },
+  sessions: { node_id: 'nodes', parent_node_id: 'nodes' },
+};
+const decoder = new TextDecoder('utf-8', { fatal: true });
 
-// Track migration statistics
-const stats = { success: 0, failed: 0, skipped: 0 };
-
-/**
- * Extract user_id from a JSON data object.
- * Checks userId first, then user_id, falls back to 'default_user'.
- */
-function extractUserId(data) {
-  return data?.userId ?? data?.user_id ?? 'default_user';
+function check(condition, message) {
+  if (!condition) throw new Error(message);
 }
 
-/**
- * Safely read and parse a JSON file, returning { data, error }.
- */
-function safeReadJson(dir, file) {
+function field(data, key, extra) {
+  const camel = key.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
+  const keys = [key, camel, extra].filter(name => name && Object.hasOwn(data, name));
+  if (!keys.length) return undefined;
+  const value = data[keys[0]];
+  check(keys.every(name => isDeepStrictEqual(value, data[name])), 'conflicting aliases for ' + key);
+  return value;
+}
+
+function readJson(path) {
+  check(lstatSync(path).isFile(), 'expected a regular JSON file');
+  const bytes = readFileSync(path);
+  let record;
   try {
-    const raw = readFileSync(join(dir, file), 'utf8');
-    const data = JSON.parse(raw);
-    return { data, error: null };
-  } catch (err) {
-    return { data: null, error: err };
+    record = JSON.parse(decoder.decode(bytes));
+  } catch {
+    throw new Error('invalid UTF-8 or JSON');
+  }
+  check(record && typeof record === 'object' && !Array.isArray(record), 'expected a JSON object');
+  return record;
+}
+
+function externalUrl(url) {
+  return URL.canParse(url) && ['http:', 'https:'].includes(new URL(url).protocol);
+}
+
+function checkMedia(root, file) {
+  const name = file.stored_filename;
+  if (name == null) {
+    // Older external-only attachments have no local bytes. Never fetch them.
+    file.url ??= file.source_url;
+    check(externalUrl(file.url), 'missing stored_filename or external URL');
+    return;
+  }
+  check(/^[A-Za-z0-9._-]+$/.test(name) && name !== '.' && name !== '..',
+    'invalid stored_filename');
+  const blobs = join(root, 'blobs');
+  check(lstatSync(blobs, { throwIfNoEntry: false })?.isDirectory(), 'missing blobs directory');
+  const blob = lstatSync(join(blobs, name), { throwIfNoEntry: false });
+  check(blob?.isFile(), 'missing media blobs/' + name);
+  check(file.size == null || file.size === blob.size, 'size differs from blobs/' + name);
+  file.size = blob.size;
+  const localUrl = '/media/files/' + name;
+  file.url ??= localUrl;
+  check(file.url === localUrl || externalUrl(file.url), 'url differs from stored_filename');
+}
+
+function normalizeRow(table, columns, data, path, project) {
+  const row = {};
+  for (const key of columns) {
+    const extra = key === 'id' ? table.slice(0, -1) + 'Id' : key === 'source_url' ? 'external_url' : null;
+    let value = field(data, key, extra) ?? null;
+    if (key === 'messages' || key === 'result_urls') {
+      value ??= [];
+      check(Array.isArray(value), key + ' must be an array');
+      if (key === 'result_urls') check(value.every(url => typeof url === 'string'), 'invalid result_urls');
+      value = JSON.stringify(value);
+    } else if (key === 'x' || key === 'y') {
+      value ??= 0;
+      check(Number.isFinite(value), 'invalid coordinate ' + key);
+    } else if (key === 'size' || key === 'scene_id') {
+      if (typeof value === 'string' && /^-?\d+$/.test(value)) value = Number(value);
+      check(value == null || (Number.isSafeInteger(value) && (key !== 'size' || value >= 0)), 'invalid ' + key);
+    } else {
+      if (key === 'task_id' && Number.isSafeInteger(value)) value = String(value);
+      check(value == null || typeof value === 'string', 'invalid ' + key);
+    }
+    row[key] = value;
+  }
+  row.user_id ??= project?.owner ?? 'default_user';
+  check(row.user_id.trim() && (!project || row.user_id === project.owner), 'invalid or mismatched user_id');
+  row.created_at ??= row.updated_at ?? lstatSync(path).mtime.toISOString();
+  row.updated_at ??= row.created_at;
+  if (table === 'projects') row.name ??= 'Untitled project';
+  if (table === 'nodes' || table === 'sessions') {
+    row.media_type ??= 'image';
+    row.status ??= table === 'nodes' ? 'pending' : 'queued';
+  }
+  if (table === 'edges') row.edge_type ??= 'scene_order';
+  return row;
+}
+
+// The old project arrays determine membership and insertion order. Some older
+// dumps omit an array entirely; only in that case rely on the child's project_id.
+function projectIndex(data, owner) {
+  const indexes = {};
+  for (const table of tables.slice(1)) {
+    const key = table.slice(0, -1) + '_ids';
+    const ids = field(data, key);
+    if (ids === undefined) continue;
+    check(Array.isArray(ids) && ids.every(id => typeof id === 'string')
+      && new Set(ids).size === ids.length, 'invalid ' + key);
+    indexes[table] = new Set(ids);
+  }
+  return { owner, indexes };
+}
+
+function importTable(db, root, table, projects) {
+  const dir = join(root, table);
+  const info = lstatSync(dir, { throwIfNoEntry: false });
+  check(!info || info.isDirectory(), 'expected a directory for ' + table);
+  const files = new Set(info ? readdirSync(dir).filter(file => file.endsWith('.json')).sort() : []);
+  const count = files.size;
+  const key = table.slice(0, -1) + '_ids';
+  // Table names are fixed here and columns come from the fresh db.js schema.
+  const columns = db.pragma('table_info(' + table + ')').map(column => column.name);
+  const insert = db.prepare('INSERT INTO ' + table + ' (' + columns.join(',') +
+    ') VALUES (' + columns.map(name => '@' + name).join(',') + ')');
+
+  function add(file, expectedProject) {
+    try {
+      const path = join(dir, file);
+      const data = readJson(path);
+      const projectId = table === 'projects' ? undefined : field(data, 'project_id');
+      const project = projects.get(projectId);
+      if (table !== 'projects') {
+        check(project, 'missing project_id or project');
+        check(expectedProject === projectId || (!expectedProject && !project.indexes[table]),
+          'inconsistent project ' + key);
+      }
+      const row = normalizeRow(table, columns, data, path, project);
+      check(row.id && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(row.id)
+        && row.id + '.json' === file, 'invalid id or filename mismatch');
+      if (table === 'projects') projects.set(row.id, projectIndex(data, row.user_id));
+      if (table === 'files') checkMedia(root, row);
+      insert.run(row);
+    } catch (error) {
+      throw new Error(join(table, file) + ': ' + error.message);
+    }
+  }
+
+  if (table !== 'projects') {
+    for (const [projectId, project] of projects) {
+      for (const id of project.indexes[table] ?? []) {
+        const file = id + '.json';
+        check(files.delete(file), 'projects/' + projectId + '.json: missing or duplicate ' + key + ' entry ' + id);
+        add(file, projectId);
+      }
+    }
+  }
+  for (const file of files) add(file);
+  return count;
+}
+
+function checkResultUrls(db) {
+  // Multiple nodes can share one file row, but two owners of a blob would
+  // allow deleting one attachment to remove the other's bytes.
+  const owners = new Map();
+  for (const file of db.prepare('SELECT id, project_id, stored_filename FROM files WHERE stored_filename IS NOT NULL').iterate()) {
+    check(!owners.has(file.stored_filename), 'files/' + file.id + '.json: duplicate stored_filename');
+    owners.set(file.stored_filename, file.project_id);
+  }
+  for (const [table, key] of [['nodes', 'result_url'], ['sessions', 'result_urls']]) {
+    const query = db.prepare('SELECT id, project_id, ' + key + ' FROM ' + table);
+    for (const row of query.iterate()) {
+      const urls = table === 'nodes' ? [row.result_url] : JSON.parse(row.result_urls);
+      for (const url of urls) {
+        const local = /^\/?media\/files\/([^?#]*)/.exec(url);
+        if (!local) continue;
+        check(owners.get(local[1]) === row.project_id,
+          table + '/' + row.id + '.json: missing or cross-project media in ' + key);
+      }
+    }
   }
 }
 
-console.log(`Starting migration from: ${DATA_ROOT}`);
-
-const insertProject = db.prepare(`
-  INSERT OR REPLACE INTO projects (id, user_id, name, script_text, created_at, updated_at)
-  VALUES (@id, @user_id, @name, @script_text, @created_at, @updated_at)
-`);
-const insertNode = db.prepare(`
-  INSERT OR REPLACE INTO nodes (id, user_id, project_id, session_id, file_id, parent_node_id, scene_id, media_type, x, y, prompt, status, aspect, style, task_id, result_url, error, created_at, updated_at)
-  VALUES (@id, @user_id, @project_id, @session_id, @file_id, @parent_node_id, @scene_id, @media_type, @x, @y, @prompt, @status, @aspect, @style, @task_id, @result_url, @error, @created_at, @updated_at)
-`);
-const insertEdge = db.prepare(`
-  INSERT OR REPLACE INTO edges (id, user_id, project_id, source_node_id, target_node_id, edge_type, created_at, updated_at)
-  VALUES (@id, @user_id, @project_id, @source_node_id, @target_node_id, @edge_type, @created_at, @updated_at)
-`);
-const insertFile = db.prepare(`
-  INSERT OR REPLACE INTO files (id, user_id, project_id, node_id, filename, stored_filename, mime_type, media_type, prompt, scene_id, size, source_url, url, created_at, updated_at)
-  VALUES (@id, @user_id, @project_id, @node_id, @filename, @stored_filename, @mime_type, @media_type, @prompt, @scene_id, @size, @source_url, @url, @created_at, @updated_at)
-`);
-const insertSession = db.prepare(`
-  INSERT OR REPLACE INTO sessions (id, user_id, project_id, node_id, parent_node_id, message, media_type, aspect, style, status, task_id, upstream_status, result_urls, messages, error, last_polled_at, created_at, updated_at)
-  VALUES (@id, @user_id, @project_id, @node_id, @parent_node_id, @message, @media_type, @aspect, @style, @status, @task_id, @upstream_status, @result_urls, @messages, @error, @last_polled_at, @created_at, @updated_at)
-`);
-
-db.transaction(() => {
-  const readDir = (dir) => existsSync(dir) ? readdirSync(dir).filter(f => f.endsWith('.json')) : [];
-  const readFile = (dir, file) => JSON.parse(readFileSync(join(dir, file), 'utf8'));
-
-  // 1. Projects
-  const projectDir = join(DATA_ROOT, 'projects');
-  readDir(projectDir).forEach(f => {
-    const { data: p, error } = safeReadJson(projectDir, f);
-    if (error) {
-      console.error(`[PROJECTS] Failed to read ${f}: ${error.message}`);
-      stats.failed++;
-      return;
+// SQLite only enforces some of these links and does not enforce project ownership.
+function checkReferences(db) {
+  for (const [table, fields] of Object.entries(references)) {
+    for (const [key, target] of Object.entries(fields)) {
+      const invalid = db.prepare('SELECT child.id FROM ' + table + ' child LEFT JOIN ' + target +
+        ' parent ON parent.id = child.' + key + ' AND parent.project_id = child.project_id' +
+        ' WHERE child.' + key + ' IS NOT NULL AND parent.id IS NULL LIMIT 1').get();
+      if (invalid) throw new Error(table + '/' + invalid.id + '.json: missing or cross-project ' + key);
     }
-    const user_id = extractUserId(p);
-    insertProject.run({
-      id: p.id,
-      user_id,
-      name: p.name || 'Untitled',
-      script_text: p.script_text || null,
-      created_at: p.created_at || new Date().toISOString(),
-      updated_at: p.updated_at || new Date().toISOString()
-    });
-    stats.success++;
-  });
+  }
+  checkResultUrls(db);
+  check(!db.pragma('foreign_key_check').length, 'foreign key check failed');
+  check(db.pragma('quick_check', { simple: true }) === 'ok', 'SQLite consistency check failed');
+}
 
-  // 2. Nodes
-  const nodeDir = join(DATA_ROOT, 'nodes');
-  readDir(nodeDir).forEach(f => {
-    const { data: n, error } = safeReadJson(nodeDir, f);
-    if (error) {
-      console.error(`[NODES] Failed to read ${f}: ${error.message}`);
-      stats.failed++;
-      return;
+function checkDestination(root) {
+  for (const name of ['canvas.sqlite', 'canvas.sqlite-wal', 'canvas.sqlite-shm', 'canvas.sqlite-journal']) {
+    check(!lstatSync(join(root, name), { throwIfNoEntry: false }), 'refusing to overwrite ' + name);
+  }
+}
+
+async function migrate(root) {
+  check(lstatSync(root).isDirectory(), 'expected an offline backup directory');
+  checkDestination(root);
+  const stage = mkdtempSync(join(root, '.canvas-import-'));
+  const counts = {};
+  try {
+    // db.js opens the database as an import side effect. Bind only this child
+    // process to staging before loading it. Never load server.js or poll tasks.
+    process.env.CANVAS_DATA_DIR = stage;
+    const { default: db } = await import('./db.js');
+    try {
+      // Publish a self-contained database with no WAL sidecar.
+      check(db.pragma('journal_mode = DELETE', { simple: true }) === 'delete', 'cannot disable WAL');
+      db.transaction(() => {
+        db.pragma('defer_foreign_keys = ON');
+        const projects = new Map();
+        for (const table of tables) {
+          counts[table] = importTable(db, root, table, projects);
+          check(counts.projects, 'no projects found in backup');
+        }
+        checkReferences(db);
+      }).immediate();
+    } finally {
+      db.close();
     }
-    const user_id = extractUserId(n);
-    insertNode.run({
-      id: n.id,
-      user_id,
-      project_id: n.project_id,
-      session_id: n.session_id || null,
-      file_id: n.file_id || null,
-      parent_node_id: n.parent_node_id || null,
-      scene_id: n.scene_id || null,
-      media_type: n.media_type || 'image',
-      x: n.x || 0,
-      y: n.y || 0,
-      prompt: n.prompt || null,
-      status: n.status || 'queued',
-      aspect: n.aspect || null,
-      style: n.style || null,
-      task_id: n.task_id || null,
-      result_url: n.result_url || null,
-      error: n.error || null,
-      created_at: n.created_at || new Date().toISOString(),
-      updated_at: n.updated_at || new Date().toISOString()
-    });
-    stats.success++;
-  });
+    checkDestination(root);
+    // Same filesystem, atomic and exclusive. Unlike rename(), link() cannot
+    // silently replace a database created while the import was in progress.
+    linkSync(join(stage, 'canvas.sqlite'), join(root, 'canvas.sqlite'));
+  } finally {
+    rmSync(stage, { recursive: true, force: true });
+  }
+  console.log('Imported into ' + join(root, 'canvas.sqlite'), counts);
+}
 
-  // 3. Edges
-  const edgeDir = join(DATA_ROOT, 'edges');
-  readDir(edgeDir).forEach(f => {
-    const { data: e, error } = safeReadJson(edgeDir, f);
-    if (error) {
-      console.error(`[EDGES] Failed to read ${f}: ${error.message}`);
-      stats.failed++;
-      return;
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  const args = process.argv.slice(2);
+  if (args.length === 1 && args[0] === '--help') {
+    console.log(usage);
+  } else if (args.length !== 2 || args[0] !== '--backup-dir' || !args[1].trim()) {
+    console.error(usage);
+    process.exitCode = 1;
+  } else {
+    try {
+      await migrate(resolve(args[1]));
+    } catch (error) {
+      console.error('Canvas import failed: ' + error.message);
+      process.exitCode = 1;
     }
-    const user_id = extractUserId(e);
-    insertEdge.run({
-      id: e.id,
-      user_id,
-      project_id: e.project_id,
-      source_node_id: e.source_node_id,
-      target_node_id: e.target_node_id,
-      edge_type: e.edge_type || 'scene_order',
-      created_at: e.created_at || new Date().toISOString(),
-      updated_at: e.updated_at || new Date().toISOString()
-    });
-    stats.success++;
-  });
-
-  // 4. Files
-  const fileDir = join(DATA_ROOT, 'files');
-  readDir(fileDir).forEach(f => {
-    const { data: file, error } = safeReadJson(fileDir, f);
-    if (error) {
-      console.error(`[FILES] Failed to read ${f}: ${error.message}`);
-      stats.failed++;
-      return;
-    }
-    const user_id = extractUserId(file);
-    insertFile.run({
-      id: file.id,
-      user_id,
-      project_id: file.project_id,
-      node_id: file.node_id || null,
-      filename: file.filename || null,
-      stored_filename: file.stored_filename || null,
-      mime_type: file.mimeType || file.mime_type || null,
-      media_type: file.mediaType || file.media_type || null,
-      prompt: file.prompt || null,
-      scene_id: file.scene_id || null,
-      size: file.size || null,
-      source_url: file.source_url || file.external_url || null,
-      url: file.url || null,
-      created_at: file.created_at || new Date().toISOString(),
-      updated_at: file.updated_at || new Date().toISOString()
-    });
-    stats.success++;
-  });
-
-  // 5. Sessions
-  const sessionDir = join(DATA_ROOT, 'sessions');
-  readDir(sessionDir).forEach(f => {
-    const { data: s, error } = safeReadJson(sessionDir, f);
-    if (error) {
-      console.error(`[SESSIONS] Failed to read ${f}: ${error.message}`);
-      stats.failed++;
-      return;
-    }
-    const user_id = extractUserId(s);
-    insertSession.run({
-      id: s.id || s.sessionId, // support sessionId fallback
-      user_id,
-      project_id: s.projectId || s.project_id, // fallbacks
-      node_id: s.nodeId || s.node_id || null,
-      parent_node_id: s.parentNodeId || s.parent_node_id || null,
-      message: s.message || null,
-      media_type: s.mediaType || s.media_type || 'image',
-      aspect: s.aspect || null,
-      style: s.style || null,
-      status: s.status || 'queued',
-      task_id: s.taskId || s.task_id || null,
-      upstream_status: s.upstreamStatus || null,
-      result_urls: s.resultUrls ? JSON.stringify(s.resultUrls) : null,
-      messages: s.messages ? JSON.stringify(s.messages) : null,
-      error: s.error || null,
-      last_polled_at: s.lastPolledAt || null,
-      created_at: s.createdAt || s.created_at || new Date().toISOString(),
-      updated_at: s.updatedAt || s.updated_at || new Date().toISOString()
-    });
-    stats.success++;
-  });
-
-})();
-
-console.log(`Migration complete. Success: ${stats.success} | Failed: ${stats.failed} | Skipped: ${stats.skipped}`);
+  }
+}

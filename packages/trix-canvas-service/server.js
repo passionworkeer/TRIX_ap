@@ -15,7 +15,6 @@ import { isIP } from 'net';
 import { basename, dirname, extname, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
 
-import db from './db.js';
 import { AsyncLocalStorage } from 'async_hooks';
 
 const contextALS = new AsyncLocalStorage();
@@ -26,13 +25,22 @@ import { v4 as uuidv4 } from 'uuid';
 import dotenv from 'dotenv';
 import { createCanvasSecurity, isLoopbackHost } from './canvasSecurity.js';
 
+const configuredDataDir = process.env.CANVAS_DATA_DIR;
 dotenv.config();
+
+// Earlier servers opened SQLite before reading .env. A media directory named
+// only in that file may have no database, even though the working directory has one.
+if (!configuredDataDir && process.env.CANVAS_DATA_DIR
+    && existsSync(resolve('data', 'canvas.sqlite'))
+    && !existsSync(resolve(process.env.CANVAS_DATA_DIR, 'canvas.sqlite'))) {
+  throw new Error('Previous working-directory database found. Set CANVAS_DATA_DIR explicitly to select the complete data directory.');
+}
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const HOST = (process.env.CANVAS_HOST || '127.0.0.1').trim() || '127.0.0.1';
 const PORT = Number(process.env.CANVAS_PORT || 8789);
 const APP_ORIGIN = process.env.CANVAS_BASE_URL || defaultBaseUrl(HOST, PORT);
-const DATA_ROOT = resolve(process.env.CANVAS_DATA_DIR || join(__dirname, 'data'));
+const { default: db, DATA_ROOT } = await import('./db.js');
 const EXPORT_ROOT = resolve(process.env.CANVAS_EXPORT_DIR || join(__dirname, 'exports'));
 const CANVAS_REQUIRE_AUTH = /^(1|true|yes)$/i.test(process.env.CANVAS_REQUIRE_AUTH || '');
 const CANVAS_ALLOW_INSECURE_PUBLIC = /^(1|true|yes)$/i.test(
@@ -323,15 +331,33 @@ function recordPath(dir, id) {
 }
 
 
+// IDs are persisted in insertion order, including the original JSON arrays
+// rebuilt by migrate.js. Scope each lookup to the selected project and owner.
+const projectChildren = Object.fromEntries(['nodes', 'edges', 'files', 'sessions'].map(table => {
+  const from = ' FROM ' + table + ' WHERE user_id = ? AND project_id = ? ORDER BY rowid';
+  return [table, {
+    ids: db.prepare('SELECT id' + from).pluck(),
+    rows: db.prepare('SELECT *' + from),
+  }];
+}));
+
+function sessionRecord(row) {
+  return {
+    ...row,
+    result_urls: row.result_urls ? JSON.parse(row.result_urls) : [],
+    messages: row.messages ? JSON.parse(row.messages) : [],
+  };
+}
+
 function readRecord(dir, id) {
   const user_id = contextALS.getStore()?.user_id || 'default_user';
   if (dir === PROJECTS_DIR) {
     const row = db.prepare('SELECT * FROM projects WHERE id = ? AND user_id = ?').get(id, user_id);
     if (!row) return null;
-    const node_ids = db.prepare('SELECT id FROM nodes WHERE project_id = ?').all(id).map(r => r.id);
-    const edge_ids = db.prepare('SELECT id FROM edges WHERE project_id = ?').all(id).map(r => r.id);
-    const file_ids = db.prepare('SELECT id FROM files WHERE project_id = ?').all(id).map(r => r.id);
-    const session_ids = db.prepare('SELECT id FROM sessions WHERE project_id = ?').all(id).map(r => r.id);
+    const node_ids = projectChildren.nodes.ids.all(user_id, id);
+    const edge_ids = projectChildren.edges.ids.all(user_id, id);
+    const file_ids = projectChildren.files.ids.all(user_id, id);
+    const session_ids = projectChildren.sessions.ids.all(user_id, id);
     return { ...row, node_ids, edge_ids, file_ids, session_ids };
   }
   if (dir === NODES_DIR) {
@@ -346,7 +372,7 @@ function readRecord(dir, id) {
   if (dir === SESSIONS_DIR) {
     const row = db.prepare('SELECT * FROM sessions WHERE id = ? AND user_id = ?').get(id, user_id);
     if (!row) return null;
-    return { ...row, result_urls: row.result_urls ? JSON.parse(row.result_urls) : [], messages: row.messages ? JSON.parse(row.messages) : [] };
+    return sessionRecord(row);
   }
   const file = recordPath(dir, id);
   if (!existsSync(file)) return null;
@@ -359,13 +385,13 @@ function writeRecord(dir, id, value) {
     // Use INSERT ... ON CONFLICT DO UPDATE instead of INSERT OR REPLACE
     // to avoid DELETE triggering ON DELETE CASCADE foreign keys
     db.prepare('INSERT INTO projects (id, user_id, name, script_text, created_at, updated_at) VALUES (@id, @user_id, @name, @script_text, @created_at, @updated_at) ON CONFLICT(id) DO UPDATE SET name=excluded.name, script_text=excluded.script_text, updated_at=excluded.updated_at').run({
-      id, user_id, name: value.name || 'Untitled', script_text: value.script_text || null, created_at: value.created_at || nowIso(), updated_at: value.updated_at || nowIso()
+      id, user_id, name: value.name || 'Untitled', script_text: value.script_text ?? null, created_at: value.created_at || nowIso(), updated_at: value.updated_at || nowIso()
     });
     return value;
   }
   if (dir === NODES_DIR) {
     db.prepare('INSERT INTO nodes (id, user_id, project_id, session_id, file_id, parent_node_id, scene_id, media_type, x, y, prompt, status, aspect, style, task_id, result_url, error, created_at, updated_at) VALUES (@id, @user_id, @project_id, @session_id, @file_id, @parent_node_id, @scene_id, @media_type, @x, @y, @prompt, @status, @aspect, @style, @task_id, @result_url, @error, @created_at, @updated_at) ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, file_id=excluded.file_id, parent_node_id=excluded.parent_node_id, scene_id=excluded.scene_id, media_type=excluded.media_type, x=excluded.x, y=excluded.y, prompt=excluded.prompt, status=excluded.status, aspect=excluded.aspect, style=excluded.style, task_id=excluded.task_id, result_url=excluded.result_url, error=excluded.error, updated_at=excluded.updated_at').run({
-      id, user_id, project_id: value.project_id, session_id: value.session_id || null, file_id: value.file_id || null, parent_node_id: value.parent_node_id || null, scene_id: value.scene_id || null, media_type: value.media_type || 'image', x: value.x || 0, y: value.y || 0, prompt: value.prompt || null, status: value.status || 'queued', aspect: value.aspect || null, style: value.style || null, task_id: value.task_id || null, result_url: value.result_url || null, error: value.error || null, created_at: value.created_at || nowIso(), updated_at: value.updated_at || nowIso()
+      id, user_id, project_id: value.project_id, session_id: value.session_id || null, file_id: value.file_id || null, parent_node_id: value.parent_node_id || null, scene_id: value.scene_id ?? null, media_type: value.media_type || 'image', x: value.x || 0, y: value.y || 0, prompt: value.prompt ?? null, status: value.status || 'queued', aspect: value.aspect ?? null, style: value.style ?? null, task_id: value.task_id ?? null, result_url: value.result_url ?? null, error: value.error ?? null, created_at: value.created_at || nowIso(), updated_at: value.updated_at || nowIso()
     });
     return value;
   }
@@ -377,13 +403,13 @@ function writeRecord(dir, id, value) {
   }
   if (dir === FILES_DIR) {
     db.prepare('INSERT INTO files (id, user_id, project_id, node_id, filename, stored_filename, mime_type, media_type, prompt, scene_id, size, source_url, url, created_at, updated_at) VALUES (@id, @user_id, @project_id, @node_id, @filename, @stored_filename, @mime_type, @media_type, @prompt, @scene_id, @size, @source_url, @url, @created_at, @updated_at) ON CONFLICT(id) DO UPDATE SET node_id=excluded.node_id, filename=excluded.filename, stored_filename=excluded.stored_filename, mime_type=excluded.mime_type, media_type=excluded.media_type, prompt=excluded.prompt, scene_id=excluded.scene_id, size=excluded.size, source_url=excluded.source_url, url=excluded.url, updated_at=excluded.updated_at').run({
-      id, user_id, project_id: value.project_id, node_id: value.node_id || null, filename: value.filename || null, stored_filename: value.stored_filename || null, mime_type: value.mime_type || value.mimeType || null, media_type: value.media_type || value.mediaType || null, prompt: value.prompt || null, scene_id: value.scene_id || null, size: value.size || null, source_url: value.source_url || value.external_url || null, url: value.url || null, created_at: value.created_at || nowIso(), updated_at: value.updated_at || nowIso()
+      id, user_id, project_id: value.project_id, node_id: value.node_id || null, filename: value.filename || null, stored_filename: value.stored_filename || null, mime_type: value.mime_type || value.mimeType || null, media_type: value.media_type || value.mediaType || null, prompt: value.prompt ?? null, scene_id: value.scene_id ?? null, size: value.size ?? null, source_url: value.source_url || value.external_url || null, url: value.url || null, created_at: value.created_at || nowIso(), updated_at: value.updated_at || nowIso()
     });
     return value;
   }
   if (dir === SESSIONS_DIR) {
     db.prepare('INSERT INTO sessions (id, user_id, project_id, node_id, parent_node_id, message, media_type, aspect, style, status, task_id, upstream_status, result_urls, messages, error, last_polled_at, created_at, updated_at) VALUES (@id, @user_id, @project_id, @node_id, @parent_node_id, @message, @media_type, @aspect, @style, @status, @task_id, @upstream_status, @result_urls, @messages, @error, @last_polled_at, @created_at, @updated_at) ON CONFLICT(id) DO UPDATE SET node_id=excluded.node_id, parent_node_id=excluded.parent_node_id, message=excluded.message, media_type=excluded.media_type, aspect=excluded.aspect, style=excluded.style, status=excluded.status, task_id=excluded.task_id, upstream_status=excluded.upstream_status, result_urls=excluded.result_urls, messages=excluded.messages, error=excluded.error, last_polled_at=excluded.last_polled_at, updated_at=excluded.updated_at').run({
-      id, user_id, project_id: value.project_id || value.projectId, node_id: value.node_id || value.nodeId || null, parent_node_id: value.parent_node_id || value.parentNodeId || null, message: value.message || null, media_type: value.media_type || value.mediaType || 'image', aspect: value.aspect || null, style: value.style || null, status: value.status || 'queued', task_id: value.task_id || value.taskId || null, upstream_status: value.upstream_status || value.upstreamStatus || null, result_urls: value.result_urls ? JSON.stringify(value.result_urls) : JSON.stringify(value.resultUrls || []), messages: value.messages ? JSON.stringify(value.messages) : JSON.stringify([]), error: value.error || null, last_polled_at: value.last_polled_at || value.lastPolledAt || null, created_at: value.created_at || value.createdAt || nowIso(), updated_at: value.updated_at || value.updatedAt || nowIso()
+      id, user_id, project_id: value.project_id || value.projectId, node_id: value.node_id || value.nodeId || null, parent_node_id: value.parent_node_id || value.parentNodeId || null, message: value.message ?? null, media_type: value.media_type || value.mediaType || 'image', aspect: value.aspect ?? null, style: value.style ?? null, status: value.status || 'queued', task_id: value.task_id ?? value.taskId ?? null, upstream_status: value.upstream_status ?? value.upstreamStatus ?? null, result_urls: value.result_urls ? JSON.stringify(value.result_urls) : JSON.stringify(value.resultUrls || []), messages: value.messages ? JSON.stringify(value.messages) : JSON.stringify([]), error: value.error ?? null, last_polled_at: value.last_polled_at ?? value.lastPolledAt ?? null, created_at: value.created_at || value.createdAt || nowIso(), updated_at: value.updated_at || value.updatedAt || nowIso()
     });
     return value;
   }
@@ -398,7 +424,7 @@ function deleteRecord(dir, id) {
   if (dir === EDGES_DIR) return db.prepare('DELETE FROM edges WHERE id = ? AND user_id = ?').run(id, user_id);
   if (dir === FILES_DIR) return db.prepare('DELETE FROM files WHERE id = ? AND user_id = ?').run(id, user_id);
   if (dir === SESSIONS_DIR) return db.prepare('DELETE FROM sessions WHERE id = ? AND user_id = ?').run(id, user_id);
-  
+
   const file = recordPath(dir, id);
   if (existsSync(file)) {
     rmSync(file, { force: true });
@@ -407,22 +433,11 @@ function deleteRecord(dir, id) {
 
 function listRecords(dir) {
   const user_id = contextALS.getStore()?.user_id || 'default_user';
-  if (dir === PROJECTS_DIR) {
-    return db.prepare('SELECT * FROM projects WHERE user_id = ?').all(user_id).map(row => {
-      row.node_ids = db.prepare('SELECT id FROM nodes WHERE project_id = ?').all(row.id).map(r => r.id);
-      row.edge_ids = db.prepare('SELECT id FROM edges WHERE project_id = ?').all(row.id).map(r => r.id);
-      row.file_ids = db.prepare('SELECT id FROM files WHERE project_id = ?').all(row.id).map(r => r.id);
-      row.session_ids = db.prepare('SELECT id FROM sessions WHERE project_id = ?').all(row.id).map(r => r.id);
-      return row;
-    });
-  }
   if (dir === NODES_DIR) return db.prepare('SELECT * FROM nodes WHERE user_id = ?').all(user_id);
   if (dir === EDGES_DIR) return db.prepare('SELECT * FROM edges WHERE user_id = ?').all(user_id);
   if (dir === FILES_DIR) return db.prepare('SELECT * FROM files WHERE user_id = ?').all(user_id);
-  if (dir === SESSIONS_DIR) return db.prepare('SELECT * FROM sessions WHERE user_id = ?').all(user_id).map(row => ({
-    ...row, result_urls: row.result_urls ? JSON.parse(row.result_urls) : [], messages: row.messages ? JSON.parse(row.messages) : []
-  }));
-  
+  if (dir === SESSIONS_DIR) return db.prepare('SELECT * FROM sessions WHERE user_id = ?').all(user_id).map(sessionRecord);
+
   return readdirSync(dir)
     .filter((name) => name.endsWith('.json'))
     .map((name) => {
@@ -710,26 +725,14 @@ function prefersAsyncResponse(req) {
 }
 
 function serializeProject(project) {
-  const fileMap = new Map();
-  const files = (project.file_ids || [])
-    .map((id) => readRecord(FILES_DIR, id))
-    .filter(Boolean)
-    .map((file) => {
-      fileMap.set(file.id, file);
-      return serializeFile(file);
-    });
-  const nodes = (project.node_ids || [])
-    .map((id) => readRecord(NODES_DIR, id))
-    .filter(Boolean)
-    .map((node) => serializeNode(node, fileMap));
-  const edges = (project.edge_ids || [])
-    .map((id) => readRecord(EDGES_DIR, id))
-    .filter(Boolean)
-    .map(serializeEdge);
-  const sessions = (project.session_ids || [])
-    .map((id) => readRecord(SESSIONS_DIR, id))
-    .filter(Boolean)
-    .map(serializeSession);
+  const owner = contextALS.getStore()?.user_id || 'default_user';
+  const rows = table => projectChildren[table].rows.all(owner, project.id);
+  const rawFiles = rows('files');
+  const fileMap = new Map(rawFiles.map(file => [file.id, file]));
+  const files = rawFiles.map(serializeFile);
+  const nodes = rows('nodes').map(node => serializeNode(node, fileMap));
+  const edges = rows('edges').map(serializeEdge);
+  const sessions = rows('sessions').map(row => serializeSession(sessionRecord(row)));
   return {
     ...project,
     scriptText: project.script_text,
@@ -2019,29 +2022,35 @@ async function refreshSession(sessionId, { force = false } = {}) {
 recoverInterruptedExportJobs();
 recoverGeneratingSessions();
 
-function projectSummaries() {
-  return listRecords(PROJECTS_DIR)
-    .map((project) => serializeProject(project))
-    .sort((left, right) => new Date(right.updatedAt) - new Date(left.updatedAt))
-    .map((project) => ({
-      id: project.id,
-      name: project.name,
-      script_text: project.script_text,
-      nodeCount: project.nodeCount,
-      edgeCount: project.edgeCount,
-      fileCount: project.fileCount,
-      sessionCount: project.sessionCount,
-      createdAt: project.createdAt,
-      updatedAt: project.updatedAt,
-      canvasUrl: project.canvasUrl,
-      sessions: project.sessions.map((session) => ({
-        id: session.id,
-        status: session.status,
-        media_type: session.media_type,
-        mediaType: session.mediaType,
-      })),
-    }));
-}
+// The project switcher needs counts and session states, never full scene
+// prompts, message histories or media records. Read one consistent snapshot.
+const summaryRows = db.prepare(`
+  SELECT p.id, p.name, p.script_text, p.created_at AS createdAt, p.updated_at AS updatedAt,
+    (SELECT count(*) FROM nodes WHERE user_id = p.user_id AND project_id = p.id) AS nodeCount,
+    (SELECT count(*) FROM edges WHERE user_id = p.user_id AND project_id = p.id) AS edgeCount,
+    (SELECT count(*) FROM files WHERE user_id = p.user_id AND project_id = p.id) AS fileCount
+  FROM projects p WHERE p.user_id = ? ORDER BY p.rowid
+`);
+const summarySessions = db.prepare(`
+  SELECT project_id, id, status, media_type FROM sessions WHERE user_id = ? ORDER BY rowid
+`);
+const projectSummaries = db.transaction(() => {
+  const owner = contextALS.getStore()?.user_id || 'default_user';
+  const byProject = new Map();
+  for (const { project_id, id, status, media_type } of summarySessions.iterate(owner)) {
+    if (!byProject.has(project_id)) byProject.set(project_id, []);
+    byProject.get(project_id).push({ id, status, media_type, mediaType: media_type });
+  }
+  return summaryRows.all(owner).map(project => {
+    const sessions = byProject.get(project.id) || [];
+    return {
+      ...project,
+      sessionCount: sessions.length,
+      canvasUrl: `${APP_ORIGIN}/canvas?projectId=${project.id}`,
+      sessions,
+    };
+  }).sort((left, right) => new Date(right.updatedAt) - new Date(left.updatedAt));
+});
 
 function getMediaFilePath(file) {
   if (!file?.stored_filename) {

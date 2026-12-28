@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { LocalStorageMessageQueueRepository } from '../../infrastructure/messageQueue/localStorageRepository';
-import { createPendingMessage, DEFAULT_RETRY_POLICY, markMessageSent } from '../../domain/messageQueue/entities';
+import { LocalStorageMessageQueueRepository } from '../localStorageRepository';
+import { createPendingMessage, markMessageSent } from '../../../domain/messageQueue/entities';
 
 describe('Message Queue Infrastructure - LocalStorageRepository', () => {
   let repo: LocalStorageMessageQueueRepository;
@@ -8,6 +8,75 @@ describe('Message Queue Infrastructure - LocalStorageRepository', () => {
   beforeEach(() => {
     localStorage.clear();
     repo = new LocalStorageMessageQueueRepository();
+  });
+
+  it('reloads storage for separate views and atomically claims a single retry', async () => {
+    const other = new LocalStorageMessageQueueRepository();
+    const first = createPendingMessage({ id: 'first', conversationId: 'a', text: 'one' });
+    const next = { ...first, id: 'next', text: 'two' };
+    expect(await repo.countPending()).toBe(0);
+    expect(await other.countPending()).toBe(0);
+    await repo.save(first);
+    await other.save(next);
+    expect(await repo.findRetryable()).toEqual([first, next]);
+    const claimed = { ...first, status: 'sending' as const };
+    const attempts = await Promise.all([
+      repo.compareAndSet(first.id, first, claimed),
+      other.compareAndSet(first.id, first, claimed),
+    ]);
+    expect(attempts.sort()).toEqual([false, true]);
+    expect(await other.findRetryable()).toEqual([next]);
+    await other.delete(first.id);
+    expect(await repo.compareAndSet(first.id, claimed, next)).toBe(false);
+    expect(await repo.findById(first.id)).toBeNull();
+  });
+
+  it('never overwrites an unreadable queue with a new empty snapshot', async () => {
+    const setItem = vi.fn();
+    const blocked = new LocalStorageMessageQueueRepository({
+      getItem: () => { throw new Error('read unavailable'); }, setItem,
+    });
+    await expect(blocked.save(createPendingMessage({ id: 'new', conversationId: 'a', text: 'draft' })))
+      .rejects.toThrow('read unavailable');
+    expect(setItem).not.toHaveBeenCalled();
+  });
+
+  it('discards malformed rows and preserves valid entries from a partially written cache', async () => {
+    const valid = createPendingMessage({ id: 'kept', conversationId: 'a', text: 'draft' });
+    localStorage.setItem('trix_message_queue', JSON.stringify({
+      version: 1, messages: [null, {}, { status: 'pending' }, valid],
+    }));
+    expect(await repo.findRetryable()).toEqual([valid]);
+  });
+
+  it('treats a non-array cache as empty before accepting fresh messages', async () => {
+    localStorage.setItem('trix_message_queue', '{"version":1,"messages":"bad"}');
+    await repo.save(createPendingMessage({ id: 'fresh', conversationId: 'a', text: 'draft' }));
+    expect(await repo.countPending()).toBe(1);
+  });
+
+  it('drops only sent entries after quota pressure and reports a persistent storage failure', async () => {
+    const pending = createPendingMessage({ id: 'pending', conversationId: 'a', text: 'draft' });
+    const write = vi.fn((key: string, value: string) => localStorage.setItem(key, value));
+    repo = new LocalStorageMessageQueueRepository({
+      getItem: key => localStorage.getItem(key),
+      setItem: write,
+    });
+    await repo.save(markMessageSent({ ...pending, id: 'sent' }, 'server'));
+    const full = () => { throw new Error('quota'); };
+    write.mockImplementationOnce(full);
+    await repo.save(pending);
+    expect(write).toHaveBeenCalledTimes(3);
+    expect(await repo.findById('sent')).toBeNull();
+    expect(await repo.findById('pending')).toEqual(pending);
+    write.mockImplementation(full);
+    await expect(repo.save({ ...pending, id: 'missing' })).rejects.toThrow('消息队列未保存');
+    expect(write).toHaveBeenCalledTimes(5);
+    expect(await repo.findById('missing')).toBeNull();
+    expect(await repo.findById('pending')).toEqual(pending);
+    const reloaded = new LocalStorageMessageQueueRepository();
+    expect(await reloaded.findById('missing')).toBeNull();
+    expect(await reloaded.findById('pending')).toEqual(pending);
   });
 
   describe('save and findById', () => {

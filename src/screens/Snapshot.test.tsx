@@ -1,11 +1,13 @@
 /**
  * Unit tests for Snapshot screen
  *
- * Minimal tests to verify the Snapshot screen renders without crashing.
+ * Drive the real capture, upload, send and navigation boundary.
  */
 import { describe, expect, it, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
+import toast from 'react-hot-toast';
+import { AppRoutes } from '../types';
 import React from 'react';
 import { createFramerMotionMock } from '../test/framerMotionMock';
 
@@ -13,6 +15,10 @@ import { createFramerMotionMock } from '../test/framerMotionMock';
 const mockT = (key: string): string => {
   const translations: Record<string, string> = {
     'snapshot.title': '快照',
+    'snapshot.confirmAnalysis': '确认分析',
+    'snapshot.identify': '识别画面内容',
+    'snapshot.extractText': '提取图片文字',
+    'snapshot.sessionChanged': '当前会话已变更，请返回后重新拍摄',
     'snapshot.takePhoto': '点击拍摄以分析',
     'snapshot.backToCamera': '返回相机',
     'snapshot.realTime': '实时',
@@ -40,19 +46,33 @@ Object.defineProperty(navigator, 'mediaDevices', {
   writable: true,
 });
 
+const flow = vi.hoisted(() => ({
+  owner: 'viewer', scope: 'paired', captured: false, connected: true, paired: true,
+  navigate: vi.fn(), upload: vi.fn(), send: vi.fn(),
+}));
+
+vi.mock('react-router-dom', async original => ({
+  ...await original<typeof import('react-router-dom')>(),
+  useNavigate: () => flow.navigate,
+}));
+vi.mock('../contexts/AuthContext', () => ({ useAuth: () => ({ user: { id: flow.owner } }) }));
+vi.mock('../features/chat/utils/nativeDraftKey', () => ({
+  nativeDraftKey: (owner: string) => owner + ':' + flow.scope,
+}));
+
 // Mock ClawbotChannelContext
 vi.mock('../contexts/ClawbotChannelContext', () => ({
   useClawbotChannel: () => ({
-    isConnected: true,
-    isPaired: true,
+    isConnected: flow.connected,
+    isPaired: flow.paired,
     isReady: false,
     botState: 'idle',
     messages: [],
-    sendMessage: vi.fn(),
+    sendMessage: flow.send,
     pairWithCode: vi.fn(),
     pairWithQR: vi.fn(),
     unpair: vi.fn(),
-    uploadAttachment: vi.fn(),
+    uploadAttachment: flow.upload,
     status: 'connected' as const,
     botOnline: false,
     lastError: null,
@@ -64,7 +84,9 @@ vi.mock('../hooks/useCamera', () => ({
   useCamera: () => ({
     videoRef: { current: null },
     isReady: false,
-    capturedPhoto: null,
+    capturedPhoto: flow.captured
+      ? { url: 'blob:fixture', blob: new Blob(['x'], { type: 'image/png' }), timestamp: 1 }
+      : null,
     startCamera: vi.fn().mockResolvedValue(undefined),
     stopCamera: vi.fn(),
     capture: vi.fn().mockReturnValue({ url: 'mock-url', blob: new Blob(), timestamp: Date.now() }),
@@ -73,16 +95,6 @@ vi.mock('../hooks/useCamera', () => ({
     setExtPhoto: vi.fn(),
     error: null,
     isSupported: true,
-  }),
-}));
-
-// Mock services
-vi.mock('../services/uploadService', () => ({
-  uploadFile: vi.fn().mockResolvedValue({
-    uri: 'https://example.com/uploaded.jpg',
-    type: 'image/jpeg',
-    size: 1024,
-    metadata: {},
   }),
 }));
 
@@ -131,6 +143,131 @@ const TestWrapper: React.FC<{ children: React.ReactNode }> = ({ children }) => (
 describe('Snapshot', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    flow.owner = 'viewer';
+    flow.scope = 'paired';
+    flow.captured = false;
+    flow.connected = true;
+    flow.paired = true;
+    flow.upload.mockResolvedValue(uploaded);
+    flow.send.mockResolvedValue(undefined);
+  });
+
+  const uploaded = {
+    attachmentId: 'photo-1', url: '/fixture/snapshot', mimeType: 'image/png', fileName: 'snapshot-1.png', size: 1,
+  };
+  const beginSend = async (beforeSend?: () => void) => {
+    const { default: Snapshot } = await import('./Snapshot');
+    flow.captured = true;
+    const page = () => <TestWrapper><Snapshot /></TestWrapper>;
+    const view = render(page());
+    fireEvent.click(screen.getByText('确认分析'));
+    fireEvent.click(screen.getByText('识别画面内容'));
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '  identify  ' } });
+    const button = screen.getByText('snapshot.sendToClawbot');
+    beforeSend?.();
+    fireEvent.click(button);
+    if (!beforeSend && flow.paired && flow.connected) fireEvent.click(button);
+    return { view, page };
+  };
+
+  it.each(['unpaired', 'offline'])('redirects %s attempts to pairing without uploading or sending', async state => {
+    if (state === 'unpaired') flow.paired = false;
+    if (state === 'offline') flow.connected = false;
+    await beginSend();
+    expect(flow.navigate).toHaveBeenCalledTimes(1);
+    expect(flow.navigate).toHaveBeenCalledWith(AppRoutes.PAIRING);
+    expect(toast.error).toHaveBeenCalledWith('Pairing required', expect.anything());
+    expect(flow.upload).not.toHaveBeenCalled();
+    expect(flow.send).not.toHaveBeenCalled();
+  });
+
+  it('stops before upload if a different valid pairing has taken over', async () => {
+    await beginSend(() => { flow.scope = 'another'; });
+    expect(flow.upload).not.toHaveBeenCalled();
+    expect(flow.send).not.toHaveBeenCalled();
+    expect(flow.navigate).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('会话已变更'));
+  });
+
+  it('sends only the selected capture once and leaves no replayable message in history', async () => {
+    await beginSend();
+    await waitFor(() => expect(flow.navigate).toHaveBeenCalledTimes(1));
+    expect(flow.upload).toHaveBeenCalledTimes(1);
+    expect(flow.upload).toHaveBeenCalledWith(expect.any(File), { fileName: 'snapshot-1.png', kind: 'image' });
+    expect(flow.send).toHaveBeenCalledTimes(1);
+    expect(flow.send).toHaveBeenCalledWith('identify', 'mixed', uploaded.url, uploaded.mimeType,
+      expect.objectContaining({ size: 1 }), [expect.objectContaining({ uploadId: 'photo-1', kind: 'image' })]);
+    const state = flow.navigate.mock.calls[0][1].state;
+    expect(state).toMatchObject({ friendId: 'clawbot', source: 'snapshot' });
+    expect(state).not.toHaveProperty('autoSendPrompt');
+    expect(state).not.toHaveProperty('photoUri');
+  });
+
+  it.each(['owner', 'pairing', 'leave', 'retake', 'unpair', 'disconnect'])('ignores an obsolete upload after %s', async action => {
+    let complete!: () => void;
+    flow.upload.mockImplementationOnce(() => new Promise(resolve => { complete = () => resolve(uploaded); }));
+    const { view, page } = await beginSend();
+    expect(flow.upload).toHaveBeenCalledTimes(1);
+    if (action === 'leave') view.unmount();
+    if (action === 'retake') fireEvent.click(screen.getByText('snapshot.retake'));
+    if (action === 'owner') {
+      flow.owner = 'another';
+      view.rerender(page());
+    }
+    if (action === 'pairing') flow.scope = 'another';
+    if (action === 'unpair' || action === 'disconnect') {
+      if (action === 'unpair') flow.paired = false;
+      else flow.connected = false;
+      view.rerender(page());
+      flow.paired = true;
+      flow.connected = true;
+      view.rerender(page());
+    }
+    await act(async () => complete());
+    expect(flow.send).not.toHaveBeenCalled();
+    expect(flow.navigate).not.toHaveBeenCalled();
+  });
+
+  it.each(['success', 'failure', 'leave', 'owner'])('keeps an in-flight send locked across a reconnect until %s', async outcome => {
+    let complete!: () => void;
+    flow.send.mockImplementationOnce(() => new Promise<void>((resolve, reject) => {
+      complete = () => outcome === 'failure' ? reject(new Error('failed')) : resolve();
+    }));
+    const { view, page } = await beginSend();
+    await waitFor(() => expect(flow.send).toHaveBeenCalledTimes(1));
+    flow.connected = false;
+    view.rerender(page());
+    flow.connected = true;
+    view.rerender(page());
+    expect(screen.getByText('snapshot.sendToClawbot')).toBeDisabled();
+    expect(screen.getByText('snapshot.retake')).toBeDisabled();
+    expect(screen.getByRole('textbox')).toBeDisabled();
+    expect(screen.getByText('提取图片文字')).toBeDisabled();
+    fireEvent.click(screen.getByText('snapshot.sendToClawbot'));
+    if (outcome === 'leave') view.unmount();
+    if (outcome === 'owner') {
+      flow.owner = 'different';
+      view.rerender(page());
+    }
+    await act(async () => complete());
+    expect(flow.upload).toHaveBeenCalledTimes(1);
+    expect(flow.send).toHaveBeenCalledTimes(1);
+    expect(flow.navigate).toHaveBeenCalledTimes(outcome === 'success' ? 1 : 0);
+    if (outcome === 'failure') {
+      expect(screen.getByText('snapshot.sendToClawbot')).toBeEnabled();
+      expect(screen.getByText('snapshot.retake')).toBeEnabled();
+      expect(screen.getByRole('textbox')).toBeEnabled();
+      expect(toast.error).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('retains the capture for an explicit retry after a failed send', async () => {
+    flow.send.mockRejectedValueOnce(new Error('offline'));
+    await beginSend();
+    await waitFor(() => expect(screen.getByText('snapshot.sendToClawbot')).toBeEnabled());
+    expect(screen.getByRole('textbox')).toHaveValue('  identify  ');
+    expect(flow.navigate).not.toHaveBeenCalled();
+    expect(flow.send).toHaveBeenCalledTimes(1);
   });
 
   it('renders without crashing', async () => {

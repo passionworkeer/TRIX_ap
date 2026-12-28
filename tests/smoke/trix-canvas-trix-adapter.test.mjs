@@ -1,3 +1,4 @@
+import { PYTHON_EXE } from '../helpers/python.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -22,7 +23,7 @@ const FIXTURE_MP4 = Buffer.from('AAABBBCCCDDDEEE');
 
 async function runPythonAsync(args, options = {}) {
   return await new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn('D:/python/python.exe', args, options);
+    const child = spawn(PYTHON_EXE, args, options);
     let stdout = '';
     let stderr = '';
 
@@ -481,13 +482,14 @@ print(json.dumps({'ok': result.get('ok'), 'mime': result.get('mime')}))
 
 // Test 7: Invalid CANVAS_BASE_URL raises ConnectionError
 test('TRIXAdapter with invalid CANVAS_BASE_URL raises ConnectionError', async () => {
+  const closedPort = await getFreePort();
   const script = `
 import sys
 sys.path.insert(0, '${SCRIPTS_ESCAPED}')
 from adapters.trix_adapter import TRIXAdapter
 import json
 
-adapter = TRIXAdapter('http://invalid-host-that-does-not-exist-12345.local:9999', 'fake-token')
+adapter = TRIXAdapter('http://127.0.0.1:${closedPort}', 'fake-token')
 try:
     result = adapter._create_session('test', 'image')
     print(json.dumps(result))

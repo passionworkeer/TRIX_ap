@@ -19,6 +19,7 @@ import trixNativeChannelClient, {
 import { useAuth } from './AuthContext';
 import { useVoiceSettings } from './VoiceSettingsContext';
 import { logger } from '../utils/logger';
+import { channelMessageId, mergeChannelMessages } from '../utils/channelMessages';
 
 function generateSecureRandomString(length: number): string {
   const array = new Uint8Array(length);
@@ -96,7 +97,7 @@ const resolveErrorMessage = (error: unknown): string => {
       return maybe.message;
     }
   }
-  return '���Ӵ���';
+  return '连接失败';
 };
 
 export const ClawbotChannelProvider: React.FC<ClawbotChannelProviderProps> = ({ children }) => {
@@ -119,6 +120,9 @@ export const ClawbotChannelProvider: React.FC<ClawbotChannelProviderProps> = ({ 
   const speakingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const replySettleTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const messagesRef = useRef<ClawbotChannelMessage[]>([]);
+  const timelineRevision = useRef(0);
+  const pairingRevision = useRef(0);
+  const acceptHistory = useRef(true);
   const activeVoiceMessageIdRef = useRef<string | null>(null);
   const pendingVoiceMessageIdRef = useRef<string | null>(null);
   const pendingBotReplyRef = useRef(false);
@@ -135,15 +139,11 @@ export const ClawbotChannelProvider: React.FC<ClawbotChannelProviderProps> = ({ 
     }
   }, [botState]);
 
-  const toPersistedMessageId = useCallback((message: ClawbotChannelMessage): string => {
-    const metadata = message.metadata as { clientMessageId?: string } | undefined;
-    if (metadata?.clientMessageId) {
-      return metadata.clientMessageId;
-    }
-    if (message.id && message.id.length > 0) {
-      return message.id;
-    }
-    return `${message.sender}-${message.timestamp}`;
+  // A websocket event and a history response can arrive before React commits
+  // either render. Keep the authoritative batch synchronous for both handlers.
+  const commitMessages = useCallback((next: ClawbotChannelMessage[]) => {
+    messagesRef.current = next;
+    setMessages(next);
   }, []);
 
   const clearReplyAliasMapping = useCallback((canonicalKey: string) => {
@@ -257,58 +257,52 @@ export const ClawbotChannelProvider: React.FC<ClawbotChannelProviderProps> = ({ 
   const handleBotMessageState = useCallback((message: ClawbotChannelMessage) => {
     enterSpeakingWithTimeout(message);
     if (voiceEnabled) {
-      pendingVoiceMessageIdRef.current = toPersistedMessageId(message);
+      pendingVoiceMessageIdRef.current = channelMessageId(message);
     }
-  }, [enterSpeakingWithTimeout, toPersistedMessageId, voiceEnabled]);
+  }, [enterSpeakingWithTimeout, voiceEnabled]);
 
-  const resetSessionScopedState = useCallback(() => {
+  const clearMessages = useCallback(() => {
+    timelineRevision.current += 1;
+    acceptHistory.current = false;
     pendingReplyKeysRef.current.clear();
     replyAliasMapRef.current.clear();
+    commitMessages([]);
+    setLatestBotMessage(null);
+    setHasSessionConversationStarted(false);
+    enterIdle();
+  }, [commitMessages, enterIdle]);
+
+  const resetSessionScopedState = useCallback(() => {
+    clearMessages();
+    acceptHistory.current = true;
     setStatus('DISCONNECTED');
     setPairingStatus('idle');
     setPairingCode(null);
-    setMessages([]);
-    setLatestBotMessage(null);
-    setHasSessionConversationStarted(false);
     setLastError(null);
     setBotOnline(false);
-    enterIdle();
-  }, [enterIdle]);
+  }, [clearMessages]);
 
   const upsertMessageState = useCallback((message: ClawbotChannelMessage) => {
-    setMessages((prev) => {
-      const messageId = toPersistedMessageId(message);
-      const existingIndex = prev.findIndex((entry) => toPersistedMessageId(entry) === messageId);
-      if (existingIndex >= 0) {
-        const next = [...prev];
-        next[existingIndex] = {
-          ...next[existingIndex],
-          ...message,
-          id: messageId,
-        };
-        return next;
-      }
-
-      const next = [...prev, { ...message, id: messageId }]
-        .sort((left, right) => left.timestamp - right.timestamp)
-        .slice(-MAX_MESSAGES);
-      return next;
-    });
-  }, [toPersistedMessageId]);
+    const id = channelMessageId(message);
+    const current = messagesRef.current;
+    const isNew = !current.some(entry => entry.id === id);
+    commitMessages(mergeChannelMessages(current, [message], 'live').slice(-MAX_MESSAGES));
+    return isNew;
+  }, [commitMessages]);
 
   const rebuildPendingReplyState = useCallback((allMessages: ClawbotChannelMessage[]) => {
     pendingReplyKeysRef.current.clear();
     replyAliasMapRef.current.clear();
 
-    const sortedMessages = [...allMessages].sort((left, right) => left.timestamp - right.timestamp);
-    for (const message of sortedMessages) {
+    // Resolve server IDs before processing replies, even for equal timestamps.
+    for (const message of allMessages) {
       if (message.sender === 'user') {
         const metadata = message.metadata as {
           clientMessageId?: string;
           serverMessageId?: string;
           serviceDispatchPending?: boolean;
         } | undefined;
-        const canonicalKey = toPersistedMessageId(message);
+        const canonicalKey = channelMessageId(message);
         const isPending = metadata?.serviceDispatchPending !== false;
 
         replyAliasMapRef.current.set(canonicalKey, canonicalKey);
@@ -322,17 +316,16 @@ export const ClawbotChannelProvider: React.FC<ClawbotChannelProviderProps> = ({ 
         if (isPending) {
           pendingReplyKeysRef.current.add(canonicalKey);
         }
-        continue;
       }
-
+    }
+    for (const message of allMessages) {
       if (message.sender === 'bot' && message.replyToMessageId) {
         clearPendingReplyKey(message.replyToMessageId);
       }
     }
-  }, [clearPendingReplyKey, toPersistedMessageId]);
+  }, [clearPendingReplyKey]);
 
   useEffect(() => {
-    messagesRef.current = messages;
     const latestBot = [...messages].reverse().find((message) => message.sender === 'bot') || null;
     setLatestBotMessage(latestBot);
     setHasSessionConversationStarted(messages.length > 0);
@@ -347,6 +340,7 @@ export const ClawbotChannelProvider: React.FC<ClawbotChannelProviderProps> = ({ 
 
   useEffect(() => {
     const handleConnecting = () => {
+      acceptHistory.current = true;
       setStatus('CONNECTING');
       setLastError(null);
     };
@@ -359,12 +353,14 @@ export const ClawbotChannelProvider: React.FC<ClawbotChannelProviderProps> = ({ 
       setPairingCode(session?.pairingCode ?? null);
     };
     const handleDisconnected = () => {
+      setBotOnline(false);
       setStatus('DISCONNECTED');
     };
     const handleReconnecting = () => {
       setStatus('RECONNECTING');
     };
     const handlePairingSuccess = (payload: { deviceId: string; deviceName: string }) => {
+      resetSessionScopedState();
       setPairingStatus('paired');
       setStatus('PAIRED');
       setDeviceId(payload.deviceId);
@@ -373,40 +369,36 @@ export const ClawbotChannelProvider: React.FC<ClawbotChannelProviderProps> = ({ 
       setLastError(null);
     };
     const handleUnpaired = () => {
+      pairingRevision.current++;
       resetSessionScopedState();
     };
     const handleBotOnline = (payload: { message: string; timestamp: number }) => {
       setBotOnline(true);
-      toast.success(payload.message || 'OpenClaw ������', {
+      toast.success(payload.message || 'OpenClaw 已连接', {
         duration: 3000,
         id: `bot_online_${payload.timestamp}`,
       });
     };
     const handleBotOffline = (payload: { message: string; timestamp: number }) => {
       setBotOnline(false);
-      toast.error(payload.message || 'OpenClaw ��ǰ����', {
+      toast.error(payload.message || 'OpenClaw 当前离线', {
         duration: 5000,
         id: `bot_offline_${payload.timestamp}`,
       });
     };
     const handleHistory = (historyMessages: ClawbotChannelMessage[]) => {
-      const normalizedHistory = historyMessages.map((message) => ({
-        ...message,
-        id: toPersistedMessageId(message),
-      }));
-      rebuildPendingReplyState(normalizedHistory);
-      setMessages(normalizedHistory);
-      const latest = [...normalizedHistory].reverse().find((message) => message.sender === 'bot') || null;
-      setLatestBotMessage(latest);
-      if (pendingReplyKeysRef.current.size > 0) {
-        pendingBotReplyRef.current = true;
-        setBotState('THINKING');
+      if (!acceptHistory.current) return;
+      const merged = mergeChannelMessages(messagesRef.current, historyMessages, 'history').slice(-MAX_MESSAGES);
+      commitMessages(merged);
+      rebuildPendingReplyState(merged);
+      if (!speakingTimeoutRef.current && !activeVoiceMessageIdRef.current && !pendingVoiceMessageIdRef.current) {
+        enterIdle();
       }
     };
     const handleMessage = (message: ClawbotChannelMessage) => {
       const normalized = {
         ...message,
-        id: toPersistedMessageId(message),
+        id: channelMessageId(message),
       };
       const metadata = normalized.metadata as {
         clientMessageId?: string;
@@ -414,7 +406,7 @@ export const ClawbotChannelProvider: React.FC<ClawbotChannelProviderProps> = ({ 
       } | undefined;
 
       if (normalized.sender === 'user') {
-        const canonicalKey = toPersistedMessageId(normalized);
+        const canonicalKey = channelMessageId(normalized);
         attachPendingReplyAlias(metadata?.clientMessageId, canonicalKey);
         attachPendingReplyAlias(metadata?.serverMessageId, canonicalKey);
       }
@@ -423,13 +415,17 @@ export const ClawbotChannelProvider: React.FC<ClawbotChannelProviderProps> = ({ 
         clearPendingReplyKey(normalized.replyToMessageId);
       }
 
-      upsertMessageState(normalized);
-      if (normalized.sender === 'bot') {
+      const isNew = upsertMessageState(normalized);
+      if (isNew && normalized.sender === 'bot') {
         handleBotMessageState(normalized);
       }
     };
-    const handleError = (error: { message: string }) => {
+    const handleError = (error: { message: string; code?: string }) => {
       const message = resolveErrorMessage(error);
+      if (error.code === 'HISTORY_UNAVAILABLE') {
+        if (acceptHistory.current) setLastError(message);
+        return;
+      }
       setLastError(message);
       setStatus('ERROR');
       logger.clawbot.error('[TrixNativeContext] transport error', error);
@@ -463,20 +459,21 @@ export const ClawbotChannelProvider: React.FC<ClawbotChannelProviderProps> = ({ 
   }, [
     attachPendingReplyAlias,
     clearPendingReplyKey,
+    commitMessages,
     enterIdle,
     handleBotMessageState,
     rebuildPendingReplyState,
     resetSessionScopedState,
-    toPersistedMessageId,
     upsertMessageState,
   ]);
 
   useEffect(() => {
+    const revision = ++pairingRevision.current;
+    resetSessionScopedState();
     trixNativeChannelClient.setAuthUser(user?.id ?? null);
 
     if (!user?.id) {
       trixNativeChannelClient.disconnect();
-      resetSessionScopedState();
       return;
     }
 
@@ -488,12 +485,13 @@ export const ClawbotChannelProvider: React.FC<ClawbotChannelProviderProps> = ({ 
           logger.clawbot.warn('[TrixNativeContext] failed to bind local session to auth user', error);
         });
 
+        if (cancelled || pairingRevision.current !== revision) return;
         let session = trixNativeChannelClient.getSession();
         if (!session) {
           session = await trixNativeChannelClient.restoreSession();
         }
 
-        if (cancelled) {
+        if (cancelled || pairingRevision.current !== revision) {
           return;
         }
 
@@ -506,7 +504,7 @@ export const ClawbotChannelProvider: React.FC<ClawbotChannelProviderProps> = ({ 
           await trixNativeChannelClient.connect();
         }
       } catch (error) {
-        if (cancelled) {
+        if (cancelled || pairingRevision.current !== revision) {
           return;
         }
         const message = resolveErrorMessage(error);
@@ -541,16 +539,21 @@ export const ClawbotChannelProvider: React.FC<ClawbotChannelProviderProps> = ({ 
     setStatus('DISCONNECTED');
   }, []);
 
-  const pairWithCode = useCallback(async (code: string): Promise<boolean> => {
+  const pair = useCallback(async (value: string, byCode: boolean): Promise<boolean> => {
+    const revision = ++pairingRevision.current;
     try {
       setPairingStatus('pairing');
       setStatus('CONNECTING');
-      const result = await trixNativeChannelClient.pairWithCode(code.trim().toUpperCase());
+      const result = byCode
+        ? await trixNativeChannelClient.pairWithCode(value)
+        : await trixNativeChannelClient.pairWithQR(value);
+      if (revision !== pairingRevision.current) return false;
       const session = trixNativeChannelClient.getSession();
-      setPairingCode(session?.pairingCode ?? code.trim().toUpperCase());
+      setPairingCode(session?.pairingCode ?? (byCode ? value : null));
       setLastError(null);
       return result.success;
     } catch (error) {
+      if (revision !== pairingRevision.current) return false;
       const message = resolveErrorMessage(error);
       setPairingStatus('idle');
       setStatus('ERROR');
@@ -560,24 +563,8 @@ export const ClawbotChannelProvider: React.FC<ClawbotChannelProviderProps> = ({ 
     }
   }, []);
 
-  const pairWithQR = useCallback(async (payload: string): Promise<boolean> => {
-    try {
-      setPairingStatus('pairing');
-      setStatus('CONNECTING');
-      const result = await trixNativeChannelClient.pairWithQR(payload);
-      const session = trixNativeChannelClient.getSession();
-      setPairingCode(session?.pairingCode ?? null);
-      setLastError(null);
-      return result.success;
-    } catch (error) {
-      const message = resolveErrorMessage(error);
-      setPairingStatus('idle');
-      setStatus('ERROR');
-      setLastError(message);
-      toast.error(message);
-      return false;
-    }
-  }, []);
+  const pairWithCode = useCallback((code: string) => pair(code.trim().toUpperCase(), true), [pair]);
+  const pairWithQR = useCallback((payload: string) => pair(payload, false), [pair]);
 
   const sendMessage = useCallback(async (
     content: string,
@@ -587,6 +574,7 @@ export const ClawbotChannelProvider: React.FC<ClawbotChannelProviderProps> = ({ 
     mediaMetadata?: ClawbotChannelMessage['mediaMetadata'],
     attachments?: NativeMessageAttachmentInput[],
   ): Promise<void> => {
+    const revision = timelineRevision.current;
     const optimisticMessageId = `client_${generateSecureRandomString(18)}`;
     const optimisticAttachments = (attachments ?? []).map((attachment) => ({
       id: attachment.uploadId,
@@ -637,10 +625,18 @@ export const ClawbotChannelProvider: React.FC<ClawbotChannelProviderProps> = ({ 
         attachments,
         clientMessageId: optimisticMessageId,
       });
-      setLastError(null);
+      if (revision === timelineRevision.current) setLastError(null);
     } catch (error) {
+      if (revision !== timelineRevision.current) throw error;
+      // The server may broadcast the persisted message before the HTTP
+      // response arrives. Keep the confirmation if the response was lost.
+      const acknowledged = messagesRef.current.some(message =>
+        message.sender === 'user' && message.metadata?.clientMessageId === optimisticMessageId &&
+        typeof message.metadata.serverMessageId === 'string' && message.metadata.serverMessageId.length > 0,
+      );
+      if (acknowledged) return;
       clearPendingReplyKey(optimisticMessageId);
-      setMessages((prev) => prev.filter((message) => toPersistedMessageId(message) !== optimisticMessageId));
+      commitMessages(messagesRef.current.filter(message => channelMessageId(message) !== optimisticMessageId));
       const message = resolveErrorMessage(error);
       setLastError(message);
       toast.error(message);
@@ -649,10 +645,10 @@ export const ClawbotChannelProvider: React.FC<ClawbotChannelProviderProps> = ({ 
     }
   }, [
     clearPendingReplyKey,
+    commitMessages,
     enterIdle,
     enterThinking,
     registerPendingReplyKey,
-    toPersistedMessageId,
     upsertMessageState,
   ]);
 
@@ -712,10 +708,6 @@ export const ClawbotChannelProvider: React.FC<ClawbotChannelProviderProps> = ({ 
     resetSessionScopedState();
     setDeviceId(trixNativeChannelClient.getOrCreateClientId());
   }, [resetSessionScopedState]);
-
-  const clearMessages = useCallback(() => {
-    setMessages([]);
-  }, []);
 
   const value = useMemo<ClawbotChannelContextType>(() => ({
     status,

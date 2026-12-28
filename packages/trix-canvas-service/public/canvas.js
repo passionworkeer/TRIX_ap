@@ -107,9 +107,10 @@ const state = {
     pending: false,
   },
   viewport: { scale: 1, tx: 120, ty: 120 },
-  dragging: null,
-  linking: null,
-  panning: null,
+  gesture: null,
+  projectWrite: 0,
+  projectRead: 0,
+  pendingEdges: new Set(),
   saveQueue: new Map(),
   imageCache: new Map(),
   showEdges: true,
@@ -1061,29 +1062,32 @@ function edgeTypeForNodes(source, target) {
 }
 
 async function createEdgeBetweenNodes(sourceNodeId, targetNodeId) {
-  if (!state.project?.id || !sourceNodeId || !targetNodeId || sourceNodeId === targetNodeId) {
-    return;
-  }
-  const exists = (state.project.edges || []).some((edge) => (
-    edge.source_node_id === sourceNodeId && edge.target_node_id === targetNodeId
-  ));
-  if (exists) {
-    showToast('这条连线已存在');
+  const projectId = state.project?.id;
+  if (!projectId || !sourceNodeId || !targetNodeId || sourceNodeId === targetNodeId) return;
+  const key = JSON.stringify([projectId, sourceNodeId, targetNodeId]);
+  const matches = (edge) => edge.source_node_id === sourceNodeId && edge.target_node_id === targetNodeId;
+  if (state.pendingEdges.has(key) || state.project.edges.some(matches)) {
+    showToast(state.pendingEdges.has(key) ? '正在创建这条连线' : '这条连线已存在');
     return;
   }
   const source = state.project.nodes.find((node) => node.id === sourceNodeId);
   const target = state.project.nodes.find((node) => node.id === targetNodeId);
-  await fetchJson('/api/edges', {
-    method: 'POST',
-    body: JSON.stringify({
-      projectId: state.project.id,
-      sourceNodeId,
-      targetNodeId,
-      edgeType: edgeTypeForNodes(source, target),
-    }),
-  });
-  await loadProject(state.project.id, { preserveSelection: true });
-  showToast('连线已创建');
+  if (!source || !target) return;
+  state.pendingEdges.add(key);
+  try {
+    const created = await fetchJson('/api/edges', {
+      method: 'POST',
+      body: JSON.stringify({ projectId, sourceNodeId, targetNodeId, edgeType: edgeTypeForNodes(source, target) }),
+    });
+    state.projectWrite += 1;
+    if (projectId !== state.project?.id || projectId !== new URLSearchParams(location.search).get('projectId')) return;
+    if (!state.project.edges.some(matches)) state.project.edges.push(normalizeEdge(created));
+    renderStats();
+    renderCanvas();
+    showToast('连线已创建');
+  } finally {
+    state.pendingEdges.delete(key);
+  }
 }
 
 function updateZoomLabel() {
@@ -1480,10 +1484,10 @@ function renderCanvas() {
   if (state.showEdges) {
     (state.project?.edges || []).forEach((edge) => drawEdge(edge, nodesById));
   }
-  if (state.linking?.sourceNodeId) {
-    const sourceNode = nodesById.get(state.linking.sourceNodeId);
+  if (state.gesture?.mode === 'link') {
+    const sourceNode = nodesById.get(state.gesture.nodeId);
     if (sourceNode) {
-      drawEdgePreview(sourceNode, state.linking.toX, state.linking.toY);
+      drawEdgePreview(sourceNode, state.gesture.toX, state.gesture.toY);
     }
   }
   nodes.forEach((node) => {
@@ -1525,8 +1529,31 @@ async function loadProjects() {
 }
 
 async function loadProject(projectId, { preserveSelection = true } = {}) {
-  const response = await fetchJson(`/api/projects/${projectId}`);
-  state.project = normalizeProject(response);
+  if (new URLSearchParams(location.search).get('projectId') !== projectId) return;
+  const read = ++state.projectRead;
+  // A concurrent link or position write makes this read stale. Fetch again
+  // instead of discarding the other changes requested by the caller.
+  let response;
+  let revision;
+  do {
+    revision = state.projectWrite;
+    response = await fetchJson(`/api/projects/${projectId}`);
+    if (read !== state.projectRead || new URLSearchParams(location.search).get('projectId') !== projectId) return;
+  } while (revision !== state.projectWrite);
+  const project = normalizeProject(response);
+  if (state.project?.id !== project.id) {
+    state.gesture = null;
+    if (popupNode) closeNodePopup();
+  }
+  const drag = state.gesture?.mode === 'drag' ? state.gesture : null;
+  const preview = drag && state.project.nodes.find((node) => node.id === drag.nodeId);
+  for (const node of project.nodes) {
+    // Also restore a pending drop when switching away and back mid-save.
+    const pending = state.saveQueue.get(node.id);
+    if (pending?.projectId === projectId) Object.assign(node, pending.latest);
+    if (preview?.id === node.id) Object.assign(node, { x: preview.x, y: preview.y });
+  }
+  state.project = project;
   if (!preserveSelection || !state.project.nodes.some((node) => node.id === state.selectedNodeId)) {
     state.selectedNodeId = state.project.nodes[0]?.id || null;
   }
@@ -1816,29 +1843,57 @@ async function uploadReferenceFiles(files) {
   showToast(total === 1 ? `已上传素材：${uploadList[0].name}` : `已上传 ${total} 个素材`);
 }
 
-async function saveNodePosition(node) {
-  if (!node) return;
-  const existing = state.saveQueue.get(node.id);
-  const nextPosition = { x: node.x, y: node.y };
+// One writer per node. Keep the last acknowledged position distinct from
+// the on-screen preview, even when a poll has replaced the node object.
+function queueNodePosition(node, origin) {
+  const id = node.id;
+  const projectId = state.project.id;
+  const next = { x: node.x, y: node.y };
+  const existing = state.saveQueue.get(id);
   if (existing) {
-    existing.next = nextPosition;
-    return existing.promise;
+    existing.next = next;
+    existing.latest = next;
+    return;
   }
-  const entry = { next: null, promise: null };
-  const flush = async (position) => {
-    await fetchJson(`/api/nodes/${node.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify(position),
-    });
-    if (entry.next) {
-      const latest = entry.next;
-      entry.next = null;
-      await flush(latest);
+  const entry = { projectId, next, latest: next, confirmed: origin };
+  state.saveQueue.set(id, entry);
+  function syncPosition(position) {
+    if (state.project?.id !== projectId) return;
+    const current = state.project.nodes.find((item) => item.id === id);
+    const dragging = state.gesture?.mode === 'drag' && state.gesture.nodeId === id;
+    if (dragging) state.gesture.origin = position;
+    if (current && !(dragging && state.gesture.moved)) Object.assign(current, position);
+    renderNodeList();
+    renderCanvas();
+  }
+  runUiAction(async () => {
+    try {
+      while (entry.next) {
+        const position = entry.next;
+        entry.next = null;
+        try {
+          const saved = await fetchJson(`/api/nodes/${id}`, {
+            method: 'PATCH', body: JSON.stringify(position),
+          });
+          entry.confirmed = { x: saved.x, y: saved.y };
+          if (!entry.next) syncPosition(entry.confirmed);
+        } catch (error) {
+          if (entry.next) continue;
+          // The response may have failed after the server committed.
+          const current = await fetchJson(`/api/nodes/${id}`).catch(() => null);
+          if (entry.next) continue;
+          if (state.project?.id !== projectId) return;
+          const last = current ? { x: current.x, y: current.y } : entry.confirmed;
+          syncPosition(last);
+          throw error;
+        }
+      }
+      if (state.project?.id === projectId) showToast('节点位置已保存');
+    } finally {
+      state.projectWrite += 1;
+      state.saveQueue.delete(id);
     }
-  };
-  entry.promise = flush(nextPosition).finally(() => state.saveQueue.delete(node.id));
-  state.saveQueue.set(node.id, entry);
-  await entry.promise;
+  }, '节点位置保存失败');
 }
 
 async function savePrompt() {
@@ -2297,96 +2352,97 @@ elements.minimapCanvas.addEventListener('pointerdown', (event) => {
   panViewportToWorldCenter(world.x, world.y);
 });
 
+// A preview is both a click target and a drag handle. Decide on release and
+// measure the threshold in screen pixels so zoom never changes click behavior.
+const DRAG_THRESHOLD = 4;
 elements.canvas.addEventListener('pointerdown', (event) => {
+  if (event.button !== 0 || state.gesture) return;
   const point = worldPointFromCanvas(event.clientX, event.clientY);
-  const sourcePortNode = hitPort(point.x, point.y, 'output');
-  if (sourcePortNode) {
-    state.selectedNodeId = sourcePortNode.id;
-    state.linking = {
-      sourceNodeId: sourcePortNode.id,
-      toX: point.x,
-      toY: point.y,
-    };
-    elements.canvas.setPointerCapture(event.pointerId);
-    renderNodeList();
-    renderDetail();
-    updateDraftHint();
-    renderCanvas();
-    return;
-  }
-  const node = hitNode(point.x, point.y);
+  const source = hitPort(point.x, point.y, 'output');
+  const node = source || hitNode(point.x, point.y);
+  const start = { pointerId: event.pointerId, clientX: event.clientX, clientY: event.clientY };
   elements.canvas.setPointerCapture(event.pointerId);
-  if (node) {
-    // Click on preview area → open node popup
-    const inPreview = point.y >= node.y + HEADER_HEIGHT
-      && point.y <= node.y + HEADER_HEIGHT + PREVIEW_HEIGHT;
-    if (inPreview) {
-      state.selectedNodeId = node.id;
-      renderNodeList();
-      renderDetail();
-      openNodePopup(node);
-      renderCanvas();
-      return;
-    }
-    state.selectedNodeId = node.id;
-    state.dragging = {
-      nodeId: node.id,
-      offsetX: point.x - node.x,
-      offsetY: point.y - node.y,
+  state.selectedNodeId = node?.id || null;
+  if (source) {
+    state.gesture = { ...start, mode: 'link', nodeId: source.id, toX: point.x, toY: point.y };
+  } else if (node) {
+    state.gesture = {
+      ...start, mode: 'drag', nodeId: node.id,
+      origin: { x: node.x, y: node.y },
+      offsetX: point.x - node.x, offsetY: point.y - node.y,
+      preview: point.y >= node.y + HEADER_HEIGHT && point.y <= node.y + HEADER_HEIGHT + PREVIEW_HEIGHT,
       moved: false,
     };
-    renderNodeList();
-    renderDetail();
-    updateDraftHint();
-    renderCanvas();
   } else {
-    state.selectedNodeId = null;
-    state.panning = { startX: event.clientX, startY: event.clientY };
-    renderNodeList();
-    renderDetail();
-    updateDraftHint();
-    renderCanvas();
+    state.gesture = { ...start, mode: 'pan', tx: state.viewport.tx, ty: state.viewport.ty };
   }
+  renderNodeList();
+  renderDetail();
+  updateDraftHint();
+  renderCanvas();
 });
+
+function moveGesture(event, gesture) {
+  const dx = event.clientX - gesture.clientX;
+  const dy = event.clientY - gesture.clientY;
+  const point = worldPointFromCanvas(event.clientX, event.clientY);
+  if (gesture.mode === 'link') {
+    gesture.toX = point.x;
+    gesture.toY = point.y;
+  } else if (gesture.mode === 'pan') {
+    state.viewport.tx = gesture.tx + dx;
+    state.viewport.ty = gesture.ty + dy;
+  } else {
+    const node = state.project?.nodes.find((item) => item.id === gesture.nodeId);
+    if (!node || (!gesture.moved && Math.hypot(dx, dy) < DRAG_THRESHOLD)) return;
+    gesture.moved = true;
+    node.x = Math.max(0, Math.round(point.x - gesture.offsetX));
+    node.y = Math.max(0, Math.round(point.y - gesture.offsetY));
+  }
+  renderCanvas();
+}
 
 elements.canvas.addEventListener('pointermove', (event) => {
-  if (state.dragging && state.project) {
-    const nodeIndex = state.project.nodes.findIndex((item) => item.id === state.dragging.nodeId);
-    if (nodeIndex >= 0) {
-      const point = worldPointFromCanvas(event.clientX, event.clientY);
-      const node = state.project.nodes[nodeIndex];
-      node.x = Math.max(0, Math.round(point.x - state.dragging.offsetX));
-      node.y = Math.max(0, Math.round(point.y - state.dragging.offsetY));
-      state.project.nodes[nodeIndex] = normalizeNode(node);
-      state.dragging.moved = true;
-      renderCanvas();
-      renderNodeList();
-    }
-  } else if (state.panning) {
-    state.viewport.tx += event.clientX - state.panning.startX;
-    state.viewport.ty += event.clientY - state.panning.startY;
-    state.panning = { startX: event.clientX, startY: event.clientY };
-    renderCanvas();
-  } else {
+  const gesture = state.gesture;
+  if (!gesture) {
     const point = worldPointFromCanvas(event.clientX, event.clientY);
     elements.canvas.style.cursor = hitNode(point.x, point.y) ? 'pointer' : 'grab';
+  } else if (gesture.pointerId === event.pointerId) {
+    moveGesture(event, gesture);
   }
 });
 
-elements.canvas.addEventListener('pointerup', async (event) => {
-  if (state.dragging) {
-    const node = state.project?.nodes.find((item) => item.id === state.dragging.nodeId);
-    const moved = state.dragging.moved;
-    state.dragging = null;
-    if (node && moved) {
-      await saveNodePosition(node);
-      showToast('节点位置已保存');
-    }
-  } else if (state.panning) {
-    state.panning = null;
+function endGesture(event) {
+  const gesture = state.gesture;
+  if (!gesture || gesture.pointerId !== event.pointerId) return;
+  const cancel = event.type !== 'pointerup';
+  if (!cancel) moveGesture(event, gesture);
+  state.gesture = null;
+  if (elements.canvas.hasPointerCapture(event.pointerId)) {
+    elements.canvas.releasePointerCapture(event.pointerId);
   }
-  elements.canvas.releasePointerCapture(event.pointerId);
-});
+  if (gesture.mode === 'link') {
+    const target = !cancel && hitPort(gesture.toX, gesture.toY, 'input');
+    if (target) {
+      runUiAction(() => createEdgeBetweenNodes(gesture.nodeId, target.id), '连线失败');
+    }
+  } else if (gesture.mode === 'drag') {
+    const node = state.project?.nodes.find((item) => item.id === gesture.nodeId);
+    if (node && cancel) {
+      Object.assign(node, gesture.origin);
+    } else if (node && gesture.moved) {
+      queueNodePosition(node, gesture.origin);
+    } else if (node && gesture.preview) {
+      openNodePopup(node);
+    }
+    renderNodeList();
+  }
+  renderCanvas();
+}
+
+for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+  elements.canvas.addEventListener(type, endGesture);
+}
 
 elements.canvas.addEventListener('dblclick', (event) => {
   const point = worldPointFromCanvas(event.clientX, event.clientY);

@@ -2,7 +2,7 @@
  * Message Queue Domain - Barrel Export
  */
 
-export type { PendingMessage, MessageSendStatus, RetryPolicy } from './entities';
+export type { DeliveryTarget, PendingMessage, MessageSendStatus, RetryPolicy } from './entities';
 export {
   createPendingMessage,
   calculateNextRetryDelay,

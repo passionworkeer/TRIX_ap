@@ -18,6 +18,7 @@ import { trixPlugin } from '../src/channel.js';
 describe('trix-native channel plugin config', () => {
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
     setTrixPluginConfigProvider(() => ({}));
     mockQrGenerate.mockClear();
   });

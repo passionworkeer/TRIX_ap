@@ -36,7 +36,7 @@ import { DEFAULT_RATE_LIMITS, getRequestIp, isIpAllowed, MemoryRateLimiter, pars
 
 type SocketMeta = {
   role: 'user' | 'service' | 'agent';
-  accountId?: string;
+  accountId: string;
   conversationId?: string;
   clientId?: string;
 };
@@ -787,7 +787,7 @@ export class TrixNativeServer {
         const messages = state.messages
           .filter((entry) => entry.conversationId === conversationMessagesMatch[1])
           .map((entry) => this.serializeMessageForUser(state, conversation, entry));
-        sendJson(response, 200, { messages, agentOnline: this.isServiceOnline() });
+        sendJson(response, 200, { messages, agentOnline: this.isServiceOnline(conversation.accountId) });
         return;
       }
 
@@ -804,7 +804,7 @@ export class TrixNativeServer {
         const messages = state.messages
           .filter((entry) => entry.conversationId === legacyMessagesMatch[1])
           .map((entry) => this.serializeMessageForUser(state, conversation, entry));
-        sendJson(response, 200, { messages, agentOnline: this.isServiceOnline() });
+        sendJson(response, 200, { messages, agentOnline: this.isServiceOnline(conversation.accountId) });
         return;
       }
 
@@ -1737,7 +1737,7 @@ export class TrixNativeServer {
     searchParams: URLSearchParams,
   ): Promise<void> {
     let role = (searchParams.get('role') as SocketMeta['role'] | null) ?? 'user';
-    const accountId = this.resolveAccountId(searchParams);
+    let accountId = this.resolveAccountId(searchParams);
     if (pathname === '/api/service/ws') {
       role = 'service';
       await this.assertServiceToken(request, accountId);
@@ -1762,9 +1762,13 @@ export class TrixNativeServer {
       if (!this.readWebSocketProtocols(request).includes(USER_WS_PROTOCOL)) {
         throw new HttpError(401, 'User websocket protocol required');
       }
-      await this.assertClientToken(conversationId, this.readUserSocketClientToken(request));
+      // Clients may omit accountId or retain an older query after switching pairings.
+      const { conversation } = await this.resolveClientContext(conversationId, this.readUserSocketClientToken(request));
+      accountId = conversation.accountId;
     }
 
+    if (socket.readyState !== WebSocket.OPEN) return;
+    const becameOnline = role === 'service' && !this.isServiceOnline(accountId);
     this.sockets.set(socket, {
       role,
       accountId,
@@ -1795,15 +1799,6 @@ export class TrixNativeServer {
         },
       } satisfies ClientEnvelope<{ role: SocketMeta['role']; accountId?: string; conversationId?: string; agentOnline: boolean }>),
     );
-
-    if (role === 'service') {
-      console.info('[trix-native-server] service socket connected', {
-        accountId,
-        agentOnline: this.isServiceOnline(accountId),
-      });
-      await this.broadcast({ type: 'agent.status', payload: { online: true } }, { role: 'user' });
-      await this.drainPendingServiceMessages(accountId, socket);
-    }
 
     socket.on('message', (raw) => {
       if (role !== 'service') {
@@ -1852,9 +1847,22 @@ export class TrixNativeServer {
         reason: reason.toString(),
       });
       if (closingMeta?.role === 'service' && !this.isServiceOnline(closingMeta.accountId)) {
-        void this.broadcast({ type: 'agent.status', payload: { online: false } }, { role: 'user' });
+        void this.broadcast({ type: 'agent.status', payload: { online: false } }, { role: 'user', accountId: closingMeta.accountId });
       }
     });
+
+    // Observe close before awaiting a backlog read. Overlapping service sockets
+    // share a single online interval, but each still needs its own replay.
+    if (role === 'service') {
+      console.info('[trix-native-server] service socket connected', {
+        accountId,
+        agentOnline: this.isServiceOnline(accountId),
+      });
+      if (becameOnline) {
+        await this.broadcast({ type: 'agent.status', payload: { online: true } }, { role: 'user', accountId });
+      }
+      await this.drainPendingServiceMessages(accountId, socket);
+    }
   }
 
   private async broadcast(envelope: ClientEnvelope, target: { accountId?: string; conversationId?: string; role?: SocketMeta['role'] }): Promise<number> {

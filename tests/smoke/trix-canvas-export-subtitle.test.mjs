@@ -6,6 +6,7 @@
  *  - exit code 1 on API failure
  */
 
+import { PYTHON_EXE } from '../helpers/python.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -20,7 +21,7 @@ const SCRIPT = resolve(fileURLToPath(new URL('../..', import.meta.url)),
 
 async function runPython(args, env = {}) {
   return await new Promise((resolvePromise) => {
-    const child = spawn('D:/python/python.exe', args, {
+    const child = spawn(PYTHON_EXE, args, {
       env: { ...process.env, ...env },
       encoding: 'utf-8',
     });
@@ -64,7 +65,7 @@ result = export("proj_1")
 print(json.dumps(result, ensure_ascii=False))
 `;
 
-  const result = spawnSync('D:/python/python.exe', ['-c', code], {
+  const result = spawnSync(PYTHON_EXE, ['-c', code], {
     cwd: resolve(fileURLToPath(new URL('../..', import.meta.url))),
     encoding: 'utf-8',
   });
@@ -91,7 +92,7 @@ result = export("proj_bad")
 print(json.dumps({"ok": result["ok"], "error": result.get("error","")}, ensure_ascii=False))
 `;
 
-  const result = spawnSync('D:/python/python.exe', ['-c', code], {
+  const result = spawnSync(PYTHON_EXE, ['-c', code], {
     cwd: resolve(fileURLToPath(new URL('../..', import.meta.url))),
     encoding: 'utf-8',
     env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
@@ -130,7 +131,7 @@ result = export("proj_out", output_dir=${JSON.stringify(outputDir)})
 print(json.dumps(result, ensure_ascii=False))
 `;
 
-  const result = spawnSync('D:/python/python.exe', ['-c', code], {
+  const result = spawnSync(PYTHON_EXE, ['-c', code], {
     cwd: resolve(fileURLToPath(new URL('../..', import.meta.url))),
     encoding: 'utf-8',
   });
@@ -144,7 +145,7 @@ print(json.dumps(result, ensure_ascii=False))
 });
 
 test('export_subtitle: missing project_id → argparse error', async () => {
-  const result = spawnSync('D:/python/python.exe', [SCRIPT], {
+  const result = spawnSync(PYTHON_EXE, [SCRIPT], {
     encoding: 'utf-8',
   });
   assert.notEqual(result.status, 0, 'should exit with error when project_id is missing');
@@ -168,7 +169,7 @@ args = parser.parse_args(["my_proj", "--output-dir", "/tmp/out"])
 assert args.output_dir == "/tmp/out"
 print('{"ok": true}')
 `;
-  const result = spawnSync('D:/python/python.exe', ['-c', code], {
+  const result = spawnSync(PYTHON_EXE, ['-c', code], {
     cwd: resolve(fileURLToPath(new URL('../..', import.meta.url))),
     encoding: 'utf-8',
   });

@@ -7,6 +7,7 @@
  *  - PRESETS map coverage
  */
 
+import { PYTHON_EXE } from '../helpers/python.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -16,7 +17,7 @@ import { resolve } from 'node:path';
 const REPO_ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 
 function runPython(code) {
-  const result = spawnSync('D:/python/python.exe', ['-c', code], {
+  const result = spawnSync(PYTHON_EXE, ['-c', code], {
     cwd: REPO_ROOT,
     encoding: 'utf-8',
     env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
@@ -66,7 +67,7 @@ result = export("proj_bad")
 print(json.dumps({"ok": result["ok"], "error": result.get("error","")}, ensure_ascii=False))
 `;
 
-  const result = spawnSync('D:/python/python.exe', ['-c', code], {
+  const result = spawnSync(PYTHON_EXE, ['-c', code], {
     cwd: REPO_ROOT,
     encoding: 'utf-8',
     env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
@@ -89,7 +90,7 @@ for key, val in PRESETS.items():
 print(json.dumps({"ok": True, "presets": PRESETS}, ensure_ascii=False))
 `;
 
-  const result = spawnSync('D:/python/python.exe', ['-c', code], {
+  const result = spawnSync(PYTHON_EXE, ['-c', code], {
     cwd: REPO_ROOT,
     encoding: 'utf-8',
   });
@@ -121,7 +122,7 @@ for aspect in ["9:16", "16:9", "1:1", "4:3", "origin"]:
 print(json.dumps({"ok": True}, ensure_ascii=False))
 `;
 
-  const result = spawnSync('D:/python/python.exe', ['-c', code], {
+  const result = spawnSync(PYTHON_EXE, ['-c', code], {
     cwd: REPO_ROOT,
     encoding: 'utf-8',
   });
@@ -145,7 +146,7 @@ assert args.aspect == "16:9", args.aspect
 print('{"ok": true}')
 `;
 
-  const result = spawnSync('D:/python/python.exe', ['-c', code], {
+  const result = spawnSync(PYTHON_EXE, ['-c', code], {
     cwd: REPO_ROOT,
     encoding: 'utf-8',
   });
@@ -166,7 +167,7 @@ parser.add_argument("--aspect", "-a", default="origin", choices=list(PRESETS.key
 args = parser.parse_args(["proj", "--aspect", "bad_aspect"])
 `;
 
-  const result = spawnSync('D:/python/python.exe', ['-c', code], {
+  const result = spawnSync(PYTHON_EXE, ['-c', code], {
     cwd: REPO_ROOT,
     encoding: 'utf-8',
   });
@@ -189,7 +190,7 @@ result = export("proj_unknown_aspect")
 print(json.dumps({"result": result, "origin_desc": PRESETS["origin"]["desc"]}, ensure_ascii=False))
 `;
 
-  const result = spawnSync('D:/python/python.exe', ['-c', code], {
+  const result = spawnSync(PYTHON_EXE, ['-c', code], {
     cwd: REPO_ROOT,
     encoding: 'utf-8',
     env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
@@ -217,7 +218,7 @@ assert args.output == "/tmp/out.mp4"
 print('{"ok": true}')
 `;
 
-  const result = spawnSync('D:/python/python.exe', ['-c', code], {
+  const result = spawnSync(PYTHON_EXE, ['-c', code], {
     cwd: REPO_ROOT,
     encoding: 'utf-8',
   });

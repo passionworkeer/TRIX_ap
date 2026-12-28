@@ -5,6 +5,7 @@
  * Uses subprocess spawning pattern matching trix-canvas-skill-smoke.test.mjs.
  */
 
+import { PYTHON_EXE } from '../helpers/python.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -13,8 +14,6 @@ import { fileURLToPath } from 'node:url';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
-// Python executable - use full Windows path for spawn compatibility
-const PYTHON_EXE = 'D:\\python\\python.exe';
 
 const PARSE_SCRIPT_PY = fileURLToPath(
   new URL('../../skills/trix-canvas-skill/scripts/parse_script.py', import.meta.url),

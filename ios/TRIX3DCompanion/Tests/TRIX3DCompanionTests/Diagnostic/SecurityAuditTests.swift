@@ -453,7 +453,7 @@ final class SecurityAuditTests: XCTestCase {
 
 extension String {
     /// Repeat string n times
-    static func repeat(_ times: Int) -> String {
+    static func `repeat`(_ times: Int) -> String {
         return String(repeating: "a", count: times)
     }
 }

@@ -25,7 +25,7 @@ interface UseCameraOptions {
  * 拍照结果
  */
 export interface CapturedPhoto {
-  url: string;       // Data URL
+  url: string;       // Object URL
   blob: Blob;        // Blob 对象
   timestamp: number; // 时间戳
 }
@@ -71,51 +71,92 @@ export function useCamera(options: UseCameraOptions = {}) {
   const streamRef = useRef<MediaStream | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  // 检查浏览器支持
+  const direction = useRef(facingMode);
+  const generation = useRef(0);
+  const photo = useRef<CapturedPhoto | null>(null);
+
   useEffect(() => {
-    if (navigator.mediaDevices) {
-      setIsSupported(true);
-    } else {
-      setIsSupported(false);
-      const errMsg = '当前浏览器不支持相机功能';
-      setError(errMsg);
-      onError?.(errMsg);
+    direction.current = facingMode;
+  }, [facingMode]);
+
+  useEffect(() => {
+    const supported = typeof navigator.mediaDevices?.getUserMedia === 'function';
+    setIsSupported(supported);
+    if (!supported) {
+      const message = '当前浏览器不支持相机功能';
+      setError(message);
+      onError?.(message);
     }
   }, [onError]);
 
-  // 启动相机
+  // Releasing an old session must also invalidate pending permission requests,
+  // play() promises and canvas encodes which cannot be cancelled directly.
+  const release = useCallback(() => {
+    generation.current += 1;
+    const stream = streamRef.current;
+    streamRef.current = null;
+    stream?.getTracks().forEach(track => track.stop());
+    if (videoRef.current) videoRef.current.srcObject = null;
+  }, []);
+
+  const replacePhoto = useCallback((next: CapturedPhoto | null) => {
+    const previous = photo.current;
+    if (previous && previous.url !== next?.url) URL.revokeObjectURL(previous.url);
+    photo.current = next;
+    setCapturedPhoto(next);
+  }, []);
+
+  useEffect(() => () => {
+    release();
+    if (photo.current) URL.revokeObjectURL(photo.current.url);
+    photo.current = null;
+  }, [release]);
+
+  const stopCamera = useCallback(() => {
+    release();
+    setStatus('idle');
+  }, [release]);
+
   const startCamera = useCallback(async () => {
     if (!isSupported) {
-      const errMsg = '相机不可用';
-      setError(errMsg);
-      onError?.(errMsg);
+      const message = '相机不可用';
+      setError(message);
+      onError?.(message);
       return;
     }
 
+    release();
+    const request = generation.current;
     setStatus('requesting');
     setError('');
-
     try {
-      const constraints: MediaStreamConstraints = {
+      const stream = await navigator.mediaDevices.getUserMedia({
         video: {
-          facingMode,
+          facingMode: direction.current,
           width: { ideal: width },
           height: { ideal: height },
         },
         audio: false,
-      };
-
-      const stream = await navigator.mediaDevices.getUserMedia(constraints);
-      streamRef.current = stream;
-
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        await videoRef.current.play();
-        setStatus('ready');
+      });
+      const video = videoRef.current;
+      if (generation.current !== request || !video) {
+        stream.getTracks().forEach(track => track.stop());
+        if (generation.current === request) setStatus('idle');
+        return;
       }
+      streamRef.current = stream;
+      video.srcObject = stream;
+      await video.play();
+      if (generation.current !== request) return;
+      if (videoRef.current !== video) {
+        stopCamera();
+        return;
+      }
+      setStatus('ready');
     } catch (err) {
+      if (generation.current !== request) return;
+      release();
       let errMsg = '启动相机失败';
-
       if (err instanceof Error) {
         if (err.name === 'NotAllowedError') {
           errMsg = '相机权限被拒绝';
@@ -127,29 +168,19 @@ export function useCamera(options: UseCameraOptions = {}) {
           errMsg = `相机错误: ${err.message}`;
         }
       }
-
       setError(errMsg);
       setStatus('error');
       onError?.(errMsg);
     }
-  }, [isSupported, facingMode, width, height, onError]);
+  }, [isSupported, width, height, onError, release, stopCamera]);
 
-  // 停止相机
-  const stopCamera = useCallback(() => {
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach(track => track.stop());
-      streamRef.current = null;
-    }
-
-    if (videoRef.current) {
-      videoRef.current.srcObject = null;
-    }
-
-    setStatus('idle');
-  }, []);
+  const switchCamera = useCallback(() => {
+    direction.current = direction.current === 'environment' ? 'user' : 'environment';
+    return startCamera();
+  }, [startCamera]);
 
   // 拍照
-  const capture = useCallback(() => {
+  const capture = useCallback(({ includeDataUrl = true } = {}) => {
     if (!videoRef.current || status !== 'ready') {
       const errMsg = '相机未就绪';
       setError(errMsg);
@@ -157,6 +188,7 @@ export function useCamera(options: UseCameraOptions = {}) {
       return null;
     }
 
+    const request = ++generation.current;
     setStatus('capturing');
 
     try {
@@ -182,6 +214,7 @@ export function useCamera(options: UseCameraOptions = {}) {
 
       // 转换成 Blob
       canvas.toBlob((blob) => {
+        if (generation.current !== request) return;
         if (!blob) {
           const errMsg = '生成照片失败';
           setError(errMsg);
@@ -197,12 +230,12 @@ export function useCamera(options: UseCameraOptions = {}) {
           timestamp: Date.now(),
         };
 
-        setCapturedPhoto(photo);
+        replacePhoto(photo);
         setStatus('ready');
         onCapture?.(url, blob);
       }, 'image/jpeg', 0.9);
 
-      return canvas.toDataURL('image/jpeg', 0.9);
+      return includeDataUrl ? canvas.toDataURL('image/jpeg', 0.9) : null;
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : '拍照失败';
       setError(errMsg);
@@ -210,18 +243,17 @@ export function useCamera(options: UseCameraOptions = {}) {
       onError?.(errMsg);
       return null;
     }
-  }, [status, onCapture, onError]);
+  }, [status, onCapture, onError, replacePhoto]);
 
   const clearPhoto = useCallback(() => {
-    if (capturedPhoto) {
-      URL.revokeObjectURL(capturedPhoto.url);
-      setCapturedPhoto(null);
-    }
-  }, [capturedPhoto]);
+    replacePhoto(null);
+  }, [replacePhoto]);
 
-  const setExtPhoto = useCallback((photo: CapturedPhoto) => {
-    setCapturedPhoto(photo);
-  }, []);
+  // Ownership of the supplied object URL transfers to the hook.
+  const setExtPhoto = useCallback((next: CapturedPhoto) => {
+    stopCamera();
+    replacePhoto(next);
+  }, [replacePhoto, stopCamera]);
 
   return {
     videoRef,
@@ -235,6 +267,6 @@ export function useCamera(options: UseCameraOptions = {}) {
     capture,
     clearPhoto,
     setExtPhoto,
-    switchCamera: startCamera, // 简单实现，重新启动即可
+    switchCamera,
   };
 }

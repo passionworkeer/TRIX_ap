@@ -52,6 +52,7 @@
     "retake": "Retake",
     "confirmAnalysis": "Confirm Analysis",
     "sendToClawbot": "Send to Clawbot",
+    "switchCamera": "Switch camera",
     "takePhoto": "Click to capture and analyze",
     "capturing": "Capturing...",
     "photoReady": "Photo Ready",
@@ -67,7 +68,15 @@
     "cannotGetCamera": "Unable to get camera feed, please check permissions and retry",
     "takePhotoFirst": "Please take a photo first",
     "noPhotoToUpload": "No photo to upload, please retake",
-    "selectActionFirst": "Please click an analysis button to generate prompt"
+    "selectActionFirst": "Please click an analysis button to generate prompt",
+    "sessionChanged": "The conversation has changed. Go back and take a new photo.",
+    "sendFailed": "Could not send the snapshot. Please try again.",
+    "prompts": {
+      "identify": "Describe the main subject, key objects and likely setting in this image.",
+      "extractText": "Extract all readable text from this image and organize it by section.",
+      "generateStudyPoints": "Summarize this image in three to five key learning points.",
+      "nextSteps": "Suggest practical next steps based on this image."
+    }
   },
   "homeBotBubble": {
     "trix": "TRIX",

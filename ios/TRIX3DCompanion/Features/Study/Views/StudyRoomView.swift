@@ -52,12 +52,13 @@ struct StudyRoomView: View {
 
     // MARK: - State
 
-    @StateObject private var viewModel = StudyRoomViewModel()
+    @StateObject private var viewModel: StudyRoomViewModel
     @State private var isShowingSettings = false
     @State private var isShowingTimer = false
 
-    init(roomState: StudyRoomState? = nil) {
+    init(roomState: StudyRoomState? = nil, entryMode: StudyRoomViewModel.EntryMode = .selfStudy) {
         self.initialRoomState = roomState
+        _viewModel = StateObject(wrappedValue: StudyRoomViewModel(entryMode: entryMode))
     }
 
     // MARK: - Body
@@ -70,11 +71,15 @@ struct StudyRoomView: View {
 
                 ScrollView {
                     VStack(spacing: 20) {
-                        if viewModel.roomState != nil {
-                            // In-room view
-                            roomInfoCard
-                            participantsSection
-                            studyProgressSection
+                        if let room = viewModel.roomState, viewModel.isMemberOfRoom {
+                            TimelineView(.periodic(from: .now, by: 1)) { timeline in
+                                let remaining = room.remainingSeconds(at: timeline.date)
+                                VStack(spacing: 20) {
+                                    roomInfoCard(room, remaining: remaining)
+                                    participantsSection
+                                    studyProgressSection(remaining: remaining)
+                                }
+                            }
                             sessionControlsSection
                         } else {
                             // Entry mode selector
@@ -111,10 +116,16 @@ struct StudyRoomView: View {
             .fullScreenCover(isPresented: $isShowingTimer) {
                 if let room = viewModel.roomState {
                     StudyTimerView(roomState: Binding(
-                        get: { room },
+                        get: { viewModel.roomState ?? room },
                         set: { _ in }
-                    ))
+                    ), followsRoom: true)
+                } else {
+                    StudyTimerView(soloMinutes: viewModel.selectedDuration)
                 }
+            }
+            .onChange(of: viewModel.roomState?.roomCode) { _, _ in
+                isShowingSettings = false
+                isShowingTimer = false
             }
             .alert(L("study.room.error.title"), isPresented: Binding(
                 get: { viewModel.errorMessage != nil },
@@ -179,6 +190,7 @@ struct StudyRoomView: View {
                             viewModel.entryMode == mode ? .white : .white.opacity(0.5)
                         )
                     }
+                    .accessibilityIdentifier("study.room.mode.\(mode.rawValue)")
                 }
             }
             .padding(4)
@@ -234,13 +246,7 @@ struct StudyRoomView: View {
             }
 
             Button(action: {
-                // Navigate to solo timer with selected duration
-                dismiss()
-                NotificationCenter.default.post(
-                    name: .startSelfStudy,
-                    object: nil,
-                    userInfo: ["duration": viewModel.selectedDuration]
-                )
+                isShowingTimer = true
             }) {
                 HStack {
                     Image(systemName: "play.fill")
@@ -274,50 +280,45 @@ struct StudyRoomView: View {
                 .foregroundColor(.white.opacity(0.5))
                 .tracking(0.12)
 
-            HStack(spacing: 10) {
-                TextField(L("study.room.code.placeholder"), text: $viewModel.roomCodeInput)
-                    .font(.system(size: 15, design: .monospaced))
-                    .textInputAutocapitalization(.characters)
-                    .autocorrectionDisabled()
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
-                    .background(Color.black.opacity(0.3))
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                    .onChange(of: viewModel.roomCodeInput) { _, newValue in
-                        viewModel.roomCodeInput = newValue.uppercased()
-                    }
-
-                Button(action: {
-                    Task { await viewModel.createRoom() }
-                }) {
-                    Text(L("study.room.create"))
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
-                        .background(Color.cyan.opacity(0.7))
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
-                }
+            TextField(L("study.room.code.placeholder"), text: $viewModel.roomCodeInput)
+                .font(.system(.body, design: .monospaced))
+                .textInputAutocapitalization(.characters)
+                .autocorrectionDisabled()
+                .submitLabel(.join)
+                .foregroundColor(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .background(Color.black.opacity(0.3))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .accessibilityIdentifier("study.room.codeInput")
                 .disabled(viewModel.isLoading)
-
-                Button(action: {
-                    Task { await viewModel.joinRoomByCode() }
-                }) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.right.circle.fill")
-                            .font(.system(size: 13))
-                        Text(L("study.room.join"))
-                            .font(.system(size: 14, weight: .medium))
+                .onChange(of: viewModel.roomCodeInput) { _, value in
+                    if value.utf8.allSatisfy({ $0 < 128 }) {
+                        viewModel.roomCodeInput = value.uppercased()
                     }
-                    .foregroundColor(.black)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                    .background(Color.white)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
                 }
-                .disabled(viewModel.isLoading || viewModel.roomCodeInput.isEmpty)
+                .onSubmit { Task { await viewModel.joinRoomByCode() } }
+
+            Button(action: { Task { await viewModel.joinRoomByCode() } }) {
+                Label(L("study.room.join"), systemImage: "arrow.right.circle.fill")
+                    .frame(maxWidth: .infinity)
             }
+            .buttonStyle(.borderedProminent)
+            .accessibilityIdentifier("study.room.join")
+            .disabled(viewModel.isLoading || viewModel.roomCodeInput.isEmpty)
+
+            Divider()
+            Stepper(value: $viewModel.maxMembers, in: 2...50) {
+                Text("\(L("study.room.max.members")) · \(viewModel.maxMembers)")
+            }
+            .disabled(viewModel.isLoading)
+            Button(action: { Task { await viewModel.createRoom() } }) {
+                Label(L("study.room.create"), systemImage: "plus.circle.fill")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .accessibilityIdentifier("study.room.create")
+            .disabled(viewModel.isLoading)
         }
         .padding(20)
         .background(.ultraThinMaterial)
@@ -374,10 +375,8 @@ struct StudyRoomView: View {
     }
 
     /// Room info card (in-room)
-    private var roomInfoCard: some View {
-        guard let room = viewModel.roomState else { return AnyView(EmptyView()) }
-
-        return AnyView(
+    private func roomInfoCard(_ room: StudyRoomState, remaining: Int?) -> some View {
+        AnyView(
             VStack(alignment: .leading, spacing: 16) {
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
@@ -385,8 +384,11 @@ struct StudyRoomView: View {
                             .font(.caption)
                             .foregroundColor(.white.opacity(0.5))
                         Text(room.roomCode)
-                            .font(.title2)
-                            .fontWeight(.bold)
+                            .font(.system(.headline, design: .monospaced))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                            .textSelection(.enabled)
+                            .accessibilityIdentifier("study.room.invitation")
                     }
 
                     Spacer()
@@ -403,6 +405,7 @@ struct StudyRoomView: View {
                             .foregroundColor(Color.brandPurple)
                             .font(.title3)
                         Text("\(room.members.count)/\(room.maxMembers)")
+                            .accessibilityIdentifier("memberCount")
                             .font(.caption)
                             .foregroundColor(.white.opacity(0.6))
                     }
@@ -421,7 +424,7 @@ struct StudyRoomView: View {
                             Image(systemName: "timer")
                                 .foregroundColor(Color.brandPurple)
                                 .font(.title3)
-                            Text(formatDuration(timer.remainingSeconds))
+                            Text(formatDuration(timer.durationSeconds))
                                 .font(.caption)
                                 .foregroundColor(.white.opacity(0.6))
                         }
@@ -431,7 +434,7 @@ struct StudyRoomView: View {
                 }
 
                 // Remaining timer
-                if let remaining = viewModel.remainingSeconds, room.sessionState != .idle {
+                if let remaining {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(L("study.room.remaining"))
                             .font(.caption2)
@@ -541,8 +544,8 @@ struct StudyRoomView: View {
     }
 
     /// Study progress
-    private var studyProgressSection: some View {
-        guard let timer = viewModel.roomState?.timer else {
+    private func studyProgressSection(remaining: Int?) -> some View {
+        guard let timer = viewModel.roomState?.timer, let remaining else {
             return AnyView(
                 VStack(alignment: .leading, spacing: 12) {
                     Text(L("study.room.session.progress"))
@@ -567,7 +570,7 @@ struct StudyRoomView: View {
                     .fontWeight(.semibold)
 
                 VStack(spacing: 8) {
-                    ProgressView(value: progressFraction(for: timer))
+                    ProgressView(value: progressFraction(for: timer, remaining: remaining))
                         .tint(Color.brandPurple)
                         .scaleEffect(y: 2)
 
@@ -578,7 +581,7 @@ struct StudyRoomView: View {
 
                         Spacer()
 
-                        Text("\(formatDuration(timer.durationSeconds - timer.remainingSeconds)) / \(formatDuration(timer.durationSeconds))")
+                        Text("\(formatDuration(timer.durationSeconds - remaining)) / \(formatDuration(timer.durationSeconds))")
                             .font(.caption2)
                             .foregroundColor(.white.opacity(0.5))
                     }
@@ -593,8 +596,8 @@ struct StudyRoomView: View {
     /// Session controls
     private var sessionControlsSection: some View {
         VStack(spacing: 12) {
-            // Duration selector (host, idle state only)
-            if viewModel.isHost && viewModel.roomState?.sessionState == .idle {
+            // The native protocol starts a new interval after a pause.
+            if viewModel.isHost && viewModel.roomState?.sessionState != .focusing {
                 HStack(spacing: 8) {
                     Text(L("study.room.focus.duration"))
                         .font(.caption2)
@@ -634,7 +637,11 @@ struct StudyRoomView: View {
                     Button(action: {
                         Task { await viewModel.performHostAction(.startFocus) }
                     }) {
-                        Label(L("study.room.action.start"), systemImage: "play.fill")
+                        Label(
+                            L(viewModel.roomState?.sessionState == .resting
+                                ? "study.room.action.next" : "study.room.action.start"),
+                            systemImage: "play.fill"
+                        )
                             .font(.headline)
                             .foregroundColor(.white)
                             .frame(maxWidth: .infinity)
@@ -642,7 +649,7 @@ struct StudyRoomView: View {
                             .background(Color.green.opacity(0.75))
                             .clipShape(RoundedRectangle(cornerRadius: 14))
                     }
-                    .disabled(viewModel.isLoading || viewModel.roomState?.sessionState != .idle)
+                    .disabled(viewModel.isLoading || viewModel.roomState?.sessionState == .focusing)
 
                     Button(action: {
                         Task { await viewModel.performHostAction(.pause) }
@@ -670,15 +677,9 @@ struct StudyRoomView: View {
                     }
                     .disabled(viewModel.isLoading || viewModel.roomState?.sessionState == .idle)
                 }
-            } else {
-                // View active session button (non-host)
+            } else if viewModel.remainingSeconds != nil {
                 Button(action: { isShowingTimer = true }) {
-                    Label(
-                        viewModel.roomState?.sessionState == .idle
-                            ? L("study.room.start.session")
-                            : L("study.room.view.active"),
-                        systemImage: viewModel.roomState?.sessionState == .idle ? "timer" : "eye.fill"
-                    )
+                    Label(L("study.room.view.active"), systemImage: "eye.fill")
                     .font(.headline)
                     .foregroundColor(.white)
                     .frame(maxWidth: .infinity)
@@ -755,9 +756,9 @@ struct StudyRoomView: View {
         studyRoomSessionStateText(state)
     }
 
-    private func progressFraction(for timer: StudyRoomTimerState) -> Double {
+    private func progressFraction(for timer: StudyRoomTimerState, remaining: Int) -> Double {
         guard timer.durationSeconds > 0 else { return 0 }
-        let elapsed = timer.durationSeconds - timer.remainingSeconds
+        let elapsed = timer.durationSeconds - remaining
         return min(1.0, max(0, Double(elapsed) / Double(timer.durationSeconds)))
     }
 
@@ -907,9 +908,6 @@ private struct StudyRoomSettingsSheet: View {
 
 // MARK: - Notification Names
 
-extension Notification.Name {
-    static let startSelfStudy = Notification.Name("startSelfStudy")
-}
 
 // MARK: - Preview
 

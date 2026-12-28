@@ -1,66 +1,57 @@
 /**
  * StorageService Tests
  */
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
-// Mock localStorage - must properly simulate storage behavior
-const createLocalStorageMock = () => {
-  let store: Record<string, string> = {};
-  let length = 0;
-
-  return {
-    getItem: vi.fn((key: string) => store[key] || null),
-    setItem: vi.fn((key: string, value: string) => {
-      if (!(key in store)) length++;
-      store[key] = value;
-    }),
-    removeItem: vi.fn((key: string) => {
-      if (key in store) {
-        delete store[key];
-        length--;
-      }
-    }),
-    clear: vi.fn(() => {
-      store = {};
-      length = 0;
-    }),
-    key: vi.fn((index: number) => {
-      const keys = Object.keys(store);
-      return keys[index] || null;
-    }),
-    get length() {
-      return length;
-    },
-  };
-};
-
-const localStorageMock = createLocalStorageMock();
-
-Object.defineProperty(global, 'localStorage', {
-  value: localStorageMock,
-});
-
-// Import after mock
 import storageService from './StorageService';
+
+function createLocalStorageMock() {
+  const values = new Map<string, string>();
+  return {
+    getItem: vi.fn((key: string) => values.get(key) ?? null),
+    setItem: vi.fn((key: string, value: string) => { values.set(key, value); }),
+    removeItem: vi.fn((key: string) => { values.delete(key); }),
+    clear: vi.fn(() => values.clear()),
+    key: vi.fn((index: number) => [...values.keys()][index] ?? null),
+    get length() { return values.size; },
+  };
+}
 
 describe('StorageService', () => {
   beforeEach(() => {
-    // Reset localStorage mock
-    localStorageMock.getItem.mockReset();
-    localStorageMock.setItem.mockReset();
-    localStorageMock.removeItem.mockReset();
-    localStorageMock.clear.mockReset();
-    localStorageMock.key.mockReset();
-
-    // Clear store by calling clear
-    localStorage.clear();
-
-    // Clear service cache
+    vi.stubGlobal('localStorage', createLocalStorageMock());
     storageService.clearCache();
-    vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
   describe('set', () => {
+    it('reports quota exhaustion without discarding existing data or caching a failed update', async () => {
+      localStorage.setItem('external', 'keep');
+      await storageService.set('trix_draft', 'previous');
+      const full = new DOMException('quota', 'QuotaExceededError');
+      vi.mocked(localStorage.setItem).mockImplementationOnce(() => { throw full; });
+      await expect(storageService.set('trix_draft', 'next')).rejects.toBe(full);
+      expect(localStorage.removeItem).not.toHaveBeenCalled();
+      expect(localStorage.getItem('external')).toBe('keep');
+      expect(await storageService.get('trix_draft')).toBe('previous');
+      expect(await storageService.get('trix_draft', { useCache: false })).toBe('previous');
+    });
+
+    it('invalidates a prior cached value on a storage-only update', async () => {
+      await storageService.set('trix_draft', 'old');
+      await storageService.set('trix_draft', 'latest', { useCache: false });
+      expect(await storageService.get('trix_draft')).toBe('latest');
+    });
+
+    it('does not cache a value that persistence cannot serialize', async () => {
+      await expect(storageService.set('trix_draft', undefined)).rejects.toThrow(TypeError);
+      expect(localStorage.setItem).not.toHaveBeenCalled();
+      expect(await storageService.has('trix_draft')).toBe(false);
+    });
+
     it('should store value in localStorage', async () => {
       await storageService.set('testKey', 'testValue');
 
@@ -95,6 +86,20 @@ describe('StorageService', () => {
   });
 
   describe('get', () => {
+    it('cannot restore a deleted value from an earlier pending read', async () => {
+      localStorage.setItem('trix_draft', '"previous"');
+      const read = storageService.get('trix_draft');
+      await storageService.remove('trix_draft');
+      expect(await read).toBe('previous');
+      expect(await storageService.get('trix_draft')).toBeNull();
+    });
+
+    it('preserves non-JSON records when parsing fails', async () => {
+      localStorage.setItem('external', 'plain text');
+      expect(await storageService.get('external')).toBeNull();
+      expect(localStorage.getItem('external')).toBe('plain text');
+    });
+
     it('should retrieve value from localStorage', async () => {
       vi.mocked(localStorage.getItem).mockReturnValue(JSON.stringify('storedValue'));
 
@@ -164,23 +169,22 @@ describe('StorageService', () => {
   });
 
   describe('clear', () => {
-    it('should clear all localStorage data', async () => {
-      await storageService.set('key1', 'value1');
-      await storageService.set('key2', 'value2');
-
+    it('clears every application entry and leaves other localStorage data intact', async () => {
+      await storageService.set('trix_one', 'first');
+      await storageService.set('clawbot_two', 'second');
+      await storageService.set('trix_three', 'third');
+      localStorage.setItem('external', 'keep');
       await storageService.clear();
-
-      expect(localStorage.clear).toHaveBeenCalled();
+      expect(localStorage.clear).not.toHaveBeenCalled();
+      expect(localStorage.removeItem).toHaveBeenCalledTimes(3);
+      expect(await storageService.keys()).toEqual(['external']);
+      expect(localStorage.getItem('external')).toBe('keep');
+      expect(storageService.getCacheStats().size).toBe(0);
     });
 
     it('should clear cache', async () => {
-      await storageService.set('cached', 'value', { useCache: true });
-
+      await storageService.set('cached', 'value', { persistent: false });
       await storageService.clear();
-
-      // After clear, get should return null from localStorage
-      vi.mocked(localStorage.getItem).mockReturnValue(null);
-
       const result = await storageService.get('cached');
       expect(result).toBeNull();
     });
@@ -215,14 +219,8 @@ describe('StorageService', () => {
 
   describe('keys', () => {
     it('should return all keys from localStorage and cache', async () => {
-      // Mock localStorage.key() to return stored keys
-      vi.mocked(localStorage.key)
-        .mockReturnValueOnce('localKey1')
-        .mockReturnValueOnce('localKey2')
-        .mockReturnValueOnce(null);
-
-      // Mock localStorage.length to indicate 2 keys
-      Object.defineProperty(localStorage, 'length', { value: 2 });
+      localStorage.setItem('localKey1', 'first');
+      localStorage.setItem('localKey2', 'second');
 
       // Set a cached-only key
       await storageService.set('cachedKey', 'value', { persistent: false });
@@ -272,18 +270,8 @@ describe('StorageService', () => {
 
   describe('getSize', () => {
     it('should calculate storage size correctly', async () => {
-      // Mock localStorage to have keys
-      vi.mocked(localStorage.key)
-        .mockReturnValueOnce('key1')
-        .mockReturnValueOnce('key2')
-        .mockReturnValueOnce(null);
-
-      vi.mocked(localStorage.getItem)
-        .mockReturnValueOnce('value1') // key1 (4) + value1 (6) = 10
-        .mockReturnValueOnce('value2'); // key2 (4) + value2 (6) = 10
-
-      // Mock length property
-      Object.defineProperty(localStorage, 'length', { value: 2 });
+      localStorage.setItem('key1', 'value1');
+      localStorage.setItem('key2', 'value2');
 
       const size = await storageService.getSize();
 
@@ -296,9 +284,9 @@ describe('StorageService', () => {
       await storageService.set('cached', 'value', { useCache: true });
 
       storageService.clearCache();
-
-      const result = await storageService.get('cached');
-      expect(result).toBeNull();
+      expect(storageService.getCacheStats().size).toBe(0);
+      expect(await storageService.get('cached')).toBe('value');
+      expect(localStorage.getItem).toHaveBeenCalledWith('cached');
     });
   });
 

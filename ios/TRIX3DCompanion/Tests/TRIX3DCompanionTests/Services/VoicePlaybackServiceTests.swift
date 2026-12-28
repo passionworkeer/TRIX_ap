@@ -59,8 +59,11 @@ final class VoicePlaybackServiceTests: XCTestCase {
         playbackService.playbackStatePublisher
             .sink { state in
                 receivedStates.append(state)
-                if state == .playing || case .error = state {
+                switch state {
+                case .playing, .error:
                     stateExpectation.fulfill()
+                default:
+                    break
                 }
             }
             .store(in: &cancellables)

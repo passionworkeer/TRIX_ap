@@ -125,8 +125,7 @@ describe('openclaw module', () => {
     expect(typeof openclaw.runOpenClawCommand).toBe('function');
   });
 
-  // Uses dynamic import of child_process.spawn — may hang in sandbox without proper mock
-  it.skip('runOpenClawCommand returns same shape as runCommand', async () => {
+  it('runOpenClawCommand returns same shape as runCommand', async () => {
     const r1 = await openclaw.runCommand('status');
     const r2 = await openclaw.runOpenClawCommand('status');
     expect(r1).toMatchObject({

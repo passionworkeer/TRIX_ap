@@ -26,45 +26,17 @@ struct StudyListView: View {
 
     @State private var selectedSegment = 0
     @State private var isCreatingRoom = false
-    @State private var selectedRoom: StudyRoom?
+    @ObservedObject private var studyService = StudyService.shared
+    @ObservedObject private var auth = AuthService.shared
+    @State private var joiningRoom = false
+    @State private var joinError: String?
+    @State private var roomListError: String?
     @State private var selectedRoomState: StudyRoomState?
 
     // Backend data (loaded from API)
     @State private var activeRooms: [StudyRoom] = []
     @State private var upcomingSessions: [DemoStudySession] = []
     @State private var isLoading = false
-
-    // MARK: - Sample Data (fallback when API unavailable)
-
-    private let sampleRooms: [StudyRoom] = [
-        StudyRoom(
-            id: "1",
-            roomCode: "ABC123",
-            name: "Math Study",
-            hostUserId: "user1",
-            maxMembers: 10,
-            members: [
-                StudyRoomMember(userId: "user1", displayName: "Alice", avatarUrl: nil, joinedAt: Date(), lastActiveAt: Date(), status: .online),
-                StudyRoomMember(userId: "user2", displayName: "Bob", avatarUrl: nil, joinedAt: Date(), lastActiveAt: Date(), status: .online)
-            ],
-            sessionState: .focusing,
-            createdAt: Date(),
-            updatedAt: Date()
-        ),
-        StudyRoom(
-            id: "2",
-            roomCode: "XYZ789",
-            name: "Physics Group",
-            hostUserId: "user2",
-            maxMembers: 8,
-            members: [
-                StudyRoomMember(userId: "user3", displayName: "Charlie", avatarUrl: nil, joinedAt: Date(), lastActiveAt: Date(), status: .online)
-            ],
-            sessionState: .idle,
-            createdAt: Date(),
-            updatedAt: Date()
-        )
-    ]
 
     private let sampleSessions = [
         DemoStudySession(
@@ -118,19 +90,34 @@ struct StudyListView: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button(action: { isCreatingRoom = true }) {
-                        Image(systemName: "plus.circle.fill")
+                        Image(systemName: studyService.currentRoomState == nil ? "plus.circle.fill" : "door.left.hand.open")
                             .foregroundColor(.brandPurple)
                             .font(.title2)
                     }
+                    .accessibilityLabel("study.room.title".localized)
+                    .accessibilityIdentifier("study.room.open")
+                    .disabled(joiningRoom)
                 }
             }
-            .sheet(isPresented: $isCreatingRoom) {
+            .sheet(isPresented: $isCreatingRoom, onDismiss: reloadRooms) {
                 CreateStudyRoomView()
             }
-            .sheet(item: $selectedRoomState) { roomState in
+            .sheet(item: $selectedRoomState, onDismiss: reloadRooms) { roomState in
                 StudyRoomView(roomState: roomState)
             }
-            .task {
+            .alert("study.room.error.title".localized, isPresented: Binding(
+                get: { joinError != nil }, set: { if !$0 { joinError = nil } }
+            )) {
+                Button("action.confirm".localized) { joinError = nil }
+            } message: {
+                Text(joinError ?? "")
+            }
+            .task(id: auth.currentUser?.id) {
+                activeRooms = []
+                upcomingSessions = []
+                roomListError = nil
+                selectedRoomState = nil
+                joinError = nil
                 await loadData()
             }
         }
@@ -138,22 +125,35 @@ struct StudyListView: View {
 
     // MARK: - Data Loading
 
-    private func loadData() async {
-        isLoading = true
+    private func reloadRooms() {
+        Task { await loadRooms() }
+    }
 
-        // Fetch study rooms from backend
-        let result = await StudyService.shared.fetchStudyRooms()
+    private func loadRooms() async {
+        let owner = auth.currentUser?.id
+        let result = await studyService.fetchStudyRooms()
+        guard !Task.isCancelled, owner == auth.currentUser?.id else { return }
         switch result {
         case .success(let rooms):
             activeRooms = rooms
-        case .failure:
-            // Fallback to sample data
-            activeRooms = sampleRooms
+            roomListError = nil
+        case .failure(let failure):
+            activeRooms = []
+            roomListError = failure.localizedDescription
         }
+    }
+
+    private func loadData() async {
+        isLoading = true
+        defer { isLoading = false }
+        let owner = auth.currentUser?.id
+        await loadRooms()
+        guard !Task.isCancelled, owner == auth.currentUser?.id else { return }
 
         // Fetch study sessions from backend
         do {
             let sessions: [StudySession] = try await APIClient.shared.get(.studySessions)
+            guard !Task.isCancelled, owner == auth.currentUser?.id else { return }
             upcomingSessions = sessions.map { session in
                 DemoStudySession(
                     id: session.id,
@@ -164,11 +164,9 @@ struct StudyListView: View {
                 )
             }
         } catch {
-            // Fallback to sample data
+            guard !Task.isCancelled, owner == auth.currentUser?.id else { return }
             upcomingSessions = sampleSessions
         }
-
-        isLoading = false
     }
 
     private func formatDate(_ date: Date) -> String {
@@ -211,14 +209,23 @@ struct StudyListView: View {
                 .fontWeight(.semibold)
                 .foregroundColor(.primary)
 
-            // Rooms list
+            if let current = studyService.currentRoomState {
+                Button(current.roomCode) { selectedRoomState = current }
+                    .buttonStyle(.bordered)
+            }
+            if let roomListError {
+                Text(roomListError).foregroundStyle(.secondary)
+                Button("study.room.reload".localized, action: reloadRooms)
+            }
+            if activeRooms.isEmpty, !isLoading {
+                Button("study.room.entry.code".localized) { isCreatingRoom = true }
+                    .buttonStyle(.borderedProminent)
+            }
             VStack(spacing: 12) {
                 ForEach(activeRooms) { room in
                     StudyRoomCard(room: room, onJoin: { joinRoom(room) })
                         .buttonStyle(.plain)
-                        .onTapGesture {
-                            joinRoom(room)
-                        }
+                        .disabled(joiningRoom)
                 }
             }
         }
@@ -315,21 +322,20 @@ struct StudyListView: View {
     // MARK: - Actions
 
     private func joinRoom(_ room: StudyRoom) {
-        SecureLogger.shared.debug("Join room: \(room.name)")
-
-        // Convert StudyRoom to StudyRoomState for navigation
-        let roomState = StudyRoomState(
-            roomCode: room.roomCode,
-            hostUserId: room.hostUserId,
-            sessionState: StudyRoomSessionState(rawValue: room.sessionState.rawValue) ?? .idle,
-            members: room.members,
-            maxMembers: room.maxMembers,
-            version: 1,
-            createdAt: room.createdAt,
-            updatedAt: room.updatedAt,
-            timer: nil
-        )
-        selectedRoomState = roomState
+        guard !joiningRoom else { return }
+        joiningRoom = true
+        let owner = auth.currentUser?.id
+        Task {
+            defer { joiningRoom = false }
+            let result = await studyService.joinRoom(room.roomCode)
+            guard owner == auth.currentUser?.id else { return }
+            switch result {
+            case .success:
+                selectedRoomState = studyService.currentRoomState
+            case .failure(let error):
+                joinError = error.localizedDescription
+            }
+        }
     }
 }
 
@@ -362,7 +368,7 @@ struct StudyRoomCard: View {
                         .fill(.success)
                         .frame(width: 8, height: 8)
 
-                    Text("study.room.active".localized)
+                    Text("study.room.state.\(room.sessionState.rawValue)".localized)
                         .font(.caption2)
                         .fontWeight(.semibold)
                 }
@@ -517,230 +523,11 @@ struct StatBox: View {
 
 // MARK: - Create Study Room View
 
-/// Modal view for creating a new study room
+/// The native channel supports a capacity and an invitation code. Use the
+/// same room screen for creation and joining so the returned code stays visible.
 struct CreateStudyRoomView: View {
-    @Environment(\.dismiss) private var dismiss
-    @EnvironmentObject private var appState: AppState
-
-    @State private var roomName: String = ""
-    @State private var subject: String = ""
-    @State private var description: String = ""
-    @State private var maxParticipants: Int = 10
-    @State private var duration: Int = 60
-    @State private var isPrivate: Bool = false
-    @State private var isCreating = false
-    @State private var showError = false
-    @State private var errorMessage = ""
-
-    private let subjects = ["Mathematics", "Physics", "Chemistry", "Biology", "English", "History", "Computer Science", "Other"]
-    private let durations = [30, 45, 60, 90, 120, 180]
-
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 24) {
-                    // Header
-                    headerSection
-
-                    // Form fields
-                    formSection
-
-                    // Settings section
-                    settingsSection
-
-                    // Create button
-                    createButton
-                }
-                .padding()
-            }
-            .navigationTitle("study.create.room".localized)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button("action.cancel".localized) {
-                        dismiss()
-                    }
-                }
-            }
-            .alert("Error", isPresented: $showError) {
-                Button("OK", role: .cancel) {}
-            } message: {
-                Text(errorMessage)
-            }
-        }
-    }
-
-    // MARK: - Header Section
-
-    private var headerSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("study.create.room".localized)
-                .font(.title2)
-                .fontWeight(.bold)
-
-            Text("study.create.room.description".localized)
-                .font(.subheadline)
-                .foregroundColor(.secondary)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    // MARK: - Form Section
-
-    private var formSection: some View {
-        VStack(spacing: 16) {
-            // Room Name
-            FormField(
-                label: "study.room.name".localized,
-                text: $roomName,
-                placeholder: "e.g., Calculus Study Group"
-            )
-
-            // Subject Picker
-            VStack(alignment: .leading, spacing: 8) {
-                Text("study.subject".localized)
-                    .font(.subheadline)
-                    .fontWeight(.medium)
-                    .foregroundColor(.secondary)
-
-                Picker("Subject", selection: $subject) {
-                    ForEach(subjects, id: \.self) { subject in
-                        Text(subject).tag(subject)
-                    }
-                }
-                .pickerStyle(.menu)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding()
-                .background(Color(.systemGray6))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .stroke(Color(.systemGray4), lineWidth: 1)
-                )
-            }
-
-            // Description
-            FormField(
-                label: "study.description".localized + " (\("action.cancel".localized.lowercased()))",
-                text: $description,
-                placeholder: "What will you be studying?",
-                isMultiline: true
-            )
-        }
-    }
-
-    // MARK: - Settings Section
-
-    private var settingsSection: some View {
-        VStack(spacing: 16) {
-            // Max Participants
-            VStack(alignment: .leading, spacing: 8) {
-                Text("study.max.participants".localized + ": \(maxParticipants)")
-                    .font(.subheadline)
-                    .fontWeight(.medium)
-                    .foregroundColor(.secondary)
-
-                Slider(value: Binding(
-                    get: { Double(maxParticipants) },
-                    set: { maxParticipants = Int($0) }
-                ), in: 2...50, step: 1)
-                .tint(.brandPurple)
-            }
-
-            // Duration Picker
-            VStack(alignment: .leading, spacing: 8) {
-                Text("study.session.duration".localized)
-                    .font(.subheadline)
-                    .fontWeight(.medium)
-                    .foregroundColor(.secondary)
-
-                Picker("Duration", selection: $duration) {
-                    ForEach(durations, id: \.self) { dur in
-                        Text("\(dur) min").tag(dur)
-                    }
-                }
-                .pickerStyle(.segmented)
-            }
-
-            // Private Room Toggle
-            Toggle(isOn: $isPrivate) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("study.private.room".localized)
-                        .font(.subheadline)
-                        .fontWeight(.medium)
-
-                    Text("study.private.room.description".localized)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-            }
-            .tint(.brandPurple)
-            .padding()
-            .background(Color(.systemGray6))
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-        }
-    }
-
-    // MARK: - Actions
-
-    private var createButton: some View {
-        Button(action: createRoom) {
-            HStack {
-                if isCreating {
-                    ButtonLoadingView()
-                } else {
-                    Image(systemName: "plus.circle.fill")
-                    Text("study.create.button".localized)
-                }
-            }
-            .font(.headline)
-            .foregroundColor(.white)
-            .frame(maxWidth: .infinity)
-            .padding()
-            .background(
-                LinearGradient(
-                    colors: [.brandPurple, .brandPink],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 12))
-        }
-        .disabled(isCreating || !isFormValid)
-        .opacity(isFormValid ? 1 : 0.6)
-    }
-
-    private var isFormValid: Bool {
-        !roomName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-        !subject.isEmpty
-    }
-
-    private func createRoom() {
-        guard isFormValid else { return }
-
-        isCreating = true
-
-        Task {
-            // Use StudyService to create the room
-            let result = await StudyService.shared.createStudyRoom(
-                name: roomName,
-                maxMembers: maxParticipants
-            )
-
-            await MainActor.run {
-                isCreating = false
-
-                switch result {
-                case .success(let room):
-                    // Room created successfully, navigate to it
-                    SecureLogger.shared.info("Room created successfully: \(room.name)")
-                    dismiss()
-                case .failure(let error):
-                    errorMessage = error.localizedDescription
-                    showError = true
-                }
-            }
-        }
+        StudyRoomView(entryMode: .code)
     }
 }
 

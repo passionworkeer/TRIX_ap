@@ -42,6 +42,7 @@ i18n.use(initReactI18next).init({
 });
 
 const mocks = vi.hoisted(() => ({
+  owner: 'user-1',
   getFriends: vi.fn(),
   addFriend: vi.fn(),
   showError: vi.fn(),
@@ -56,7 +57,7 @@ vi.mock('../services/databaseService', () => ({
 
 vi.mock('../contexts/AuthContext', () => ({
   useAuth: () => ({
-    user: { id: 'user-1', email: 'tester@example.com' },
+    user: { id: mocks.owner, email: 'tester@example.com' },
     profile: { username: 'tester', avatar_url: null }
   })
 }));
@@ -125,6 +126,7 @@ const renderWithRouter = (component: React.ReactElement) => {
 describe('Chat Screen', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.owner = 'user-1';
     mocks.getFriends.mockResolvedValue([]);
     mocks.isConnected.mockReturnValue(true);
     mocks.isPaired.mockReturnValue(true);
@@ -182,6 +184,21 @@ describe('Chat Screen', () => {
       expect(screen.getByText('Alice')).toBeDefined();
       expect(screen.getByText('Bob')).toBeDefined();
     });
+  });
+
+  it('drops the previous account friends and previews while loading the next list', async () => {
+    mocks.getFriends.mockResolvedValueOnce([{
+      user_id: 'user-1', friend_id: 'friend-1', name: 'Alice', unread_count: 2, last_message: 'old preview',
+    }]).mockImplementationOnce(() => new Promise(() => {}));
+    const Chat = (await import('./Chat')).default;
+    const page = () => <I18nextProvider i18n={i18n}><BrowserRouter><Chat /></BrowserRouter></I18nextProvider>;
+    const view = render(page());
+    expect(await screen.findByText('Alice')).toBeInTheDocument();
+    mocks.owner = 'user-2';
+    view.rerender(page());
+    expect(mocks.getFriends).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText('Alice')).toBeNull();
+    expect(screen.queryByText('old preview')).toBeNull();
   });
 
   it('renders TRIX Bot entry', async () => {

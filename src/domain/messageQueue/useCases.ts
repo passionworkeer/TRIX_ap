@@ -22,6 +22,7 @@ import type { PendingMessageRepository } from './repository';
 export interface QueueMessageInput {
   id: string;
   conversationId: string;
+  target?: PendingMessage['target'];
   text: string;
   messageType?: 'text' | 'image' | 'video' | 'file' | 'voice' | 'mixed';
   mediaUri?: string;
@@ -31,15 +32,7 @@ export interface QueueMessageInput {
 }
 
 /** Send function interface - abstracts the actual sending mechanism */
-export type MessageSendFn = (params: {
-  conversationId: string;
-  text: string;
-  messageType: string;
-  mediaUri?: string;
-  mediaType?: string;
-  mediaSize?: number;
-  mediaMetadata?: Record<string, unknown>;
-}) => Promise<string>;
+export type MessageSendFn = (message: PendingMessage) => Promise<string>;
 
 /** Result of queuing a message */
 export interface QueueMessageResult {
@@ -53,14 +46,35 @@ export interface MessageQueueStatus {
   pendingCount: number;
   failedCount: number;
   sendingCount: number;
+  /** Interrupted requests may have reached the server. Do not replay blindly. */
+  unconfirmed: PendingMessage[];
   /** Messages that failed all retries and need manual intervention */
   permanentlyFailed: PendingMessage[];
 }
 
-/**
- * Use Case: Queue a message for offline-safe delivery.
- * If online, sends immediately. If offline, persists to queue.
- */
+/** A storage error after a successful delivery is not a failed send.
+ * Do not reinsert a message removed during logout or a manual clear. */
+async function deliver(
+  repository: PendingMessageRepository,
+  send: MessageSendFn,
+  pending: PendingMessage,
+  policy: RetryPolicy,
+  expected: PendingMessage | null,
+): Promise<PendingMessage | null> {
+  const sending = markMessageSending(pending);
+  // Session checks are asynchronous. A clear, replacement or another retry
+  // can happen before they resolve. Claim only the exact queued record.
+  if (!await repository.compareAndSet(pending.id, expected, sending)) return null;
+  let result: PendingMessage;
+  try {
+    result = markMessageSent(sending, await send(sending));
+  } catch (error) {
+    result = markMessageFailed(sending, error instanceof Error ? error.message : String(error), policy);
+  }
+  await repository.compareAndSet(pending.id, sending, result);
+  return result;
+}
+
 export class QueueMessageUseCase {
   constructor(
     private repository: PendingMessageRepository,
@@ -68,51 +82,18 @@ export class QueueMessageUseCase {
     private retryPolicy: RetryPolicy = DEFAULT_RETRY_POLICY,
   ) {}
 
-  async execute(input: QueueMessageInput): Promise<QueueMessageResult> {
-    const pendingMessage = createPendingMessage({
-      id: input.id,
-      conversationId: input.conversationId,
-      text: input.text,
-      messageType: input.messageType,
-      mediaUri: input.mediaUri,
-      mediaType: input.mediaType,
-      mediaSize: input.mediaSize,
-      mediaMetadata: input.mediaMetadata,
-    });
-
-    // Try to send immediately
-    try {
-      const sendingMsg = markMessageSending(pendingMessage);
-      await this.repository.save(sendingMsg);
-
-      const serverMessageId = await this.sendFn({
-        conversationId: input.conversationId,
-        text: input.text,
-        messageType: input.messageType ?? 'text',
-        mediaUri: input.mediaUri,
-        mediaType: input.mediaType,
-        mediaSize: input.mediaSize,
-        mediaMetadata: input.mediaMetadata,
-      });
-
-      const sentMsg = markMessageSent(sendingMsg, serverMessageId);
-      await this.repository.save(sentMsg);
-
-      return { message: sentMsg, sentImmediately: true };
-    } catch (error) {
-      const errorMsg = error instanceof Error ? error.message : String(error);
-      const failedMsg = markMessageFailed(pendingMessage, errorMsg, this.retryPolicy);
-      await this.repository.save(failedMsg);
-
-      return { message: failedMsg, sentImmediately: false };
+  async execute(input: QueueMessageInput, sendNow = true): Promise<QueueMessageResult> {
+    const pending = createPendingMessage(input);
+    if (!sendNow) {
+      if (!await this.repository.compareAndSet(pending.id, null, pending)) throw new Error('消息编号已存在');
+      return { message: pending, sentImmediately: false };
     }
+    const message = await deliver(this.repository, this.sendFn, pending, this.retryPolicy, null);
+    if (!message) throw new Error('消息编号已存在');
+    return { message, sentImmediately: message.status === 'sent' };
   }
 }
 
-/**
- * Use Case: Retry all eligible pending messages.
- * Processes messages one by one with exponential backoff.
- */
 export class RetryPendingMessagesUseCase {
   constructor(
     private repository: PendingMessageRepository,
@@ -120,40 +101,23 @@ export class RetryPendingMessagesUseCase {
     private retryPolicy: RetryPolicy = DEFAULT_RETRY_POLICY,
   ) {}
 
-  async execute(): Promise<{ retried: number; succeeded: number; failed: number }> {
+  async execute(
+    eligible: (message: PendingMessage) => boolean | Promise<boolean> = () => true,
+  ): Promise<{ retried: number; succeeded: number; failed: number }> {
     const messages = await this.repository.findRetryable();
     let succeeded = 0;
     let failed = 0;
 
-    for (const msg of messages) {
-      if (!canRetry(msg, this.retryPolicy)) continue;
-
-      try {
-        const sendingMsg = markMessageSending(msg);
-        await this.repository.save(sendingMsg);
-
-        const serverMessageId = await this.sendFn({
-          conversationId: msg.conversationId,
-          text: msg.text,
-          messageType: msg.messageType,
-          mediaUri: msg.mediaUri,
-          mediaType: msg.mediaType,
-          mediaSize: msg.mediaSize,
-          mediaMetadata: msg.mediaMetadata,
-        });
-
-        const sentMsg = markMessageSent(sendingMsg, serverMessageId);
-        await this.repository.save(sentMsg);
-        succeeded++;
-      } catch (error) {
-        const errorMsg = error instanceof Error ? error.message : String(error);
-        const failedMsg = markMessageFailed(msg, errorMsg, this.retryPolicy);
-        await this.repository.save(failedMsg);
-        failed++;
-      }
+    for (const queued of messages) {
+      // A clear or an earlier retry may have made the original snapshot obsolete.
+      const msg = await this.repository.findById(queued.id);
+      if (!msg || !canRetry(msg, this.retryPolicy) || !(await eligible(msg))) continue;
+      const result = await deliver(this.repository, this.sendFn, msg, this.retryPolicy, msg);
+      if (!result) continue;
+      if (result.status === 'sent') succeeded++;
+      else failed++;
     }
-
-    return { retried: messages.length, succeeded, failed };
+    return { retried: succeeded + failed, succeeded, failed };
   }
 }
 
@@ -164,16 +128,21 @@ export class RetryPendingMessagesUseCase {
 export class GetMessageQueueStatusUseCase {
   constructor(private repository: PendingMessageRepository) {}
 
-  async execute(): Promise<MessageQueueStatus> {
-    const pendingCount = await this.repository.countPending();
-    const sendingMessages = await this.repository.findByStatus('sending');
-    const failedMessages = await this.repository.findByStatus('failed');
-
+  async execute(include: (message: PendingMessage) => boolean = () => true): Promise<MessageQueueStatus> {
+    const pending = (await this.repository.findByStatus('pending')).filter(include);
+    const sending = (await this.repository.findByStatus('sending')).filter(include);
+    const failed = (await this.repository.findByStatus('failed')).filter(include);
+    const cutoff = Date.now() - 5 * 60_000;
+    const unconfirmed = sending.filter(message => {
+      const attempted = Date.parse(message.lastAttemptAt ?? '');
+      return !Number.isFinite(attempted) || attempted <= cutoff;
+    });
     return {
-      pendingCount,
-      failedCount: failedMessages.length,
-      sendingCount: sendingMessages.length,
-      permanentlyFailed: failedMessages,
+      pendingCount: pending.length,
+      failedCount: failed.length,
+      sendingCount: sending.length - unconfirmed.length,
+      unconfirmed,
+      permanentlyFailed: failed,
     };
   }
 }
@@ -184,13 +153,13 @@ export class GetMessageQueueStatusUseCase {
 export class ClearMessageQueueUseCase {
   constructor(private repository: PendingMessageRepository) {}
 
-  async execute(): Promise<void> {
+  async execute(include: (message: PendingMessage) => boolean = () => true): Promise<void> {
     const pending = await this.repository.findByStatus('pending');
     const failed = await this.repository.findByStatus('failed');
     const sending = await this.repository.findByStatus('sending');
 
     for (const msg of [...pending, ...failed, ...sending]) {
-      await this.repository.delete(msg.id);
+      if (include(msg)) await this.repository.compareAndSet(msg.id, msg, null);
     }
   }
 }

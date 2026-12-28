@@ -1,3 +1,4 @@
+import { PYTHON_EXE } from '../helpers/python.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -17,7 +18,7 @@ const FIXTURE_JPEG = Buffer.from(
 );
 
 function runPython(args, options = {}) {
-  return spawnSync('D:/python/python.exe', args, {
+  return spawnSync(PYTHON_EXE, args, {
     cwd: REPO_ROOT,
     encoding: 'utf-8',
     env: { ...process.env, PYTHONIOENCODING: 'utf-8', ...options.env },
@@ -27,7 +28,7 @@ function runPython(args, options = {}) {
 
 function runPythonAsync(args, options = {}) {
   return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn('D:/python/python.exe', args, {
+    const child = spawn(PYTHON_EXE, args, {
       cwd: REPO_ROOT,
       env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
       ...options,

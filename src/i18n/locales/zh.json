@@ -52,6 +52,7 @@
     "retake": "重拍",
     "confirmAnalysis": "确认分析",
     "sendToClawbot": "发送给 Clawbot",
+    "switchCamera": "切换摄像头",
     "takePhoto": "点击拍摄以分析",
     "capturing": "拍摄中...",
     "photoReady": "照片已就绪",
@@ -67,7 +68,15 @@
     "cannotGetCamera": "当前无法获取真实相机画面，请检查权限后重试",
     "takePhotoFirst": "请先拍摄一张真实照片",
     "noPhotoToUpload": "没有可上传的照片，请重拍",
-    "selectActionFirst": "请先点击一个分析按钮，生成提示词"
+    "selectActionFirst": "请先点击一个分析按钮，生成提示词",
+    "sessionChanged": "当前会话已变更，请返回后重新拍摄",
+    "sendFailed": "快照发送失败，请重试",
+    "prompts": {
+      "identify": "请详细识别这张图片里的主体内容、关键物体和可能场景。",
+      "extractText": "请提取这张图片中的全部可读文字，并按结构整理。",
+      "generateStudyPoints": "请基于图片内容提炼学习要点，给出3-5条重点。",
+      "nextSteps": "请结合图片内容，给出可执行的下一步行动建议。"
+    }
   },
   "homeBotBubble": {
     "trix": "TRIX",

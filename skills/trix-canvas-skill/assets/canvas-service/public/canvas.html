@@ -640,6 +640,7 @@ body::before{ display: none; }
   font-size:11px;
 }
 #mycanvas{
+  touch-action:none;
   width:100%;
   height:100%;
   display:block;
@@ -1551,6 +1552,7 @@ body::before{ display: none; }
 
 
 /* Spinner overlay for node popup regeneration */
+.node-popup-generating[hidden]{display:none}
 .node-popup-generating{
   position:absolute;
   inset:0;

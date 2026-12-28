@@ -1,3 +1,4 @@
+import { PYTHON_EXE } from '../helpers/python.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -66,7 +67,7 @@ result = workflow.run_workflow(
 print(json.dumps({"result": result, "create_calls": create_calls}, ensure_ascii=False))
 `;
 
-  const result = spawnSync('D:/python/python.exe', ['-c', code], {
+  const result = spawnSync(PYTHON_EXE, ['-c', code], {
     cwd: REPO_ROOT,
     encoding: 'utf-8',
   });
@@ -156,7 +157,7 @@ result = workflow.run_workflow(
 print(json.dumps({"result": result, "create_calls": create_calls}, ensure_ascii=False))
 `;
 
-  const result = spawnSync('D:/python/python.exe', ['-c', code], {
+  const result = spawnSync(PYTHON_EXE, ['-c', code], {
     cwd: REPO_ROOT,
     encoding: 'utf-8',
   });
@@ -223,7 +224,7 @@ result = workflow.run_workflow(
 print(json.dumps(result, ensure_ascii=False))
 `;
 
-  const result = spawnSync('D:/python/python.exe', ['-c', code], {
+  const result = spawnSync(PYTHON_EXE, ['-c', code], {
     cwd: REPO_ROOT,
     encoding: 'utf-8',
   });

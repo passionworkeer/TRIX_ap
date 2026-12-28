@@ -122,6 +122,16 @@ describe('MessageInput', () => {
     expect(defaultProps.onSend).toHaveBeenCalledWith('Hello');
   });
 
+  it.each([
+    { uploadingFile: true }, { isPaired: false }, { isUploadingVoice: true }, { input: '   ' },
+  ])('blocks keyboard and button sends with %o', async blocked => {
+    const MessageInput = (await import('./MessageInput')).default;
+    render(<MessageInput {...defaultProps} input="Hello" {...blocked} />);
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' });
+    expect(screen.getByRole('button', { name: /send/i })).toBeDisabled();
+    expect(defaultProps.onSend).not.toHaveBeenCalled();
+  });
+
   it('should call onSend when Enter is pressed', async () => {
     const MessageInput = (await import('./MessageInput')).default;
 

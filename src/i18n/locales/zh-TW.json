@@ -283,15 +283,41 @@
     "online": "線上",
     "inviteSent": "已邀請 {{name}} 一起自習"
   },
-  "common": {
-    "loading": "加載中...",
-    "error": "錯誤",
-    "success": "成功",
-    "cancel": "取消",
-    "confirm": "確認",
-    "save": "儲存",
-    "edit": "編輯",
-    "delete": "刪除",
-    "close": "關閉"
+  "snapshot": {
+    "title": "快照",
+    "snapshotAnalysis": "快照分析",
+    "backToCamera": "返回相機",
+    "noImage": "沒有圖片",
+    "promptHint": "選擇分析方式即可產生提示詞",
+    "prompt": "提示詞",
+    "promptPlaceholder": "選擇分析方式或輸入提示詞",
+    "retake": "重拍",
+    "confirmAnalysis": "確認分析",
+    "sendToClawbot": "傳送給 Clawbot",
+    "switchCamera": "切換鏡頭",
+    "takePhoto": "點一下拍攝並分析",
+    "capturing": "拍攝中...",
+    "photoReady": "相片已就緒",
+    "uploadImage": "上傳圖片",
+    "realTime": "即時",
+    "demo": "示範",
+    "switchedToDemo": "已切換至示範模式",
+    "identify": "識別畫面內容",
+    "extractText": "擷取圖片文字",
+    "generateStudyPoints": "整理學習重點",
+    "nextSteps": "建議下一步",
+    "cameraError": "相機錯誤",
+    "cannotGetCamera": "無法取得相機畫面，請檢查權限後再試",
+    "takePhotoFirst": "請先拍攝相片",
+    "noPhotoToUpload": "沒有可上傳的相片，請重拍",
+    "selectActionFirst": "請先選擇分析方式或輸入提示詞",
+    "sessionChanged": "對話已變更，請返回後重新拍攝",
+    "sendFailed": "快照傳送失敗，請再試一次",
+    "prompts": {
+      "identify": "請詳細說明這張圖片的主體、重要物件和可能場景。",
+      "extractText": "請擷取這張圖片中所有可讀文字，依原有結構整理。",
+      "generateStudyPoints": "請根據圖片整理三到五項學習重點。",
+      "nextSteps": "請依據圖片內容，建議可執行的下一步行動。"
+    }
   }
 }

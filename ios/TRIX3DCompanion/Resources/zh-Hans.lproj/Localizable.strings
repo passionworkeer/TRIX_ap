@@ -1131,7 +1131,7 @@
 "study.room.default.name" = "学习房间";
 "study.room.error.login.required" = "请先登录";
 "study.room.error.state.sync" = "房间已创建，但状态同步失败";
-"study.room.error.invalid.code" = "请输入 6 位房间号";
+"study.room.error.invalid.code" = "请输入完整的 ROOM_ 房间号或旧版 6 位房间号";
 "study.room.error.friend.room.unavailable" = "该好友当前没有可加入的房间";
 
 // MARK: - Study Statistics Additional
@@ -1503,3 +1503,16 @@
 "error.clawbot.not.paired" = "未配对任何设备";
 "error.session.refreshing" = "正在刷新会话...";
 "error.session.logging.out" = "正在退出登录...";
+"study.room.error.not.found" = "找不到该自习室";
+"study.room.error.full" = "自习室已满";
+"study.room.error.leave.first" = "请先退出当前房间";
+"study.room.error.busy" = "正在更新房间，请稍候";
+"study.room.error.invalid.state" = "请刷新房间后重试";
+"study.room.remaining" = "剩余时间";
+"study.room.action.next" = "开始下一轮";
+"study.room.reload" = "刷新房间";
+"study.timer.focus.time" = "专注时间";
+"study.timer.pause" = "暂停";
+"study.timer.resume" = "继续";
+"study.timer.start" = "开始";
+"study.timer.settings" = "计时设置";

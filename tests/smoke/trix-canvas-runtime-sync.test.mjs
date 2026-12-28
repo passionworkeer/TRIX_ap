@@ -1,3 +1,4 @@
+import { PYTHON_EXE } from '../helpers/python.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -11,7 +12,7 @@ const SYNC_SCRIPT = resolve(
 );
 
 test('packaged canvas runtime stays in sync with repo runtime', () => {
-  const result = spawnSync('D:/python/python.exe', [SYNC_SCRIPT, '--check'], {
+  const result = spawnSync(PYTHON_EXE, [SYNC_SCRIPT, '--check'], {
     cwd: REPO_ROOT,
     encoding: 'utf-8',
   });

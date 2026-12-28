@@ -6,6 +6,7 @@ import argparse
 import json
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 from _paths import (
@@ -82,23 +83,56 @@ def install(
 ) -> Path:
     workspace_dir = resolve_workspace(agent_id, workspace)
     target_dir = workspace_dir / "skills" / SKILL_ROOT.name
+    resolved = target_dir.resolve()
+    if (target_dir.is_symlink() or resolved == SKILL_ROOT or
+            SKILL_ROOT in resolved.parents or resolved in SKILL_ROOT.parents):
+        raise ValueError("The install target must be separate from the source skill")
     target_dir.parent.mkdir(parents=True, exist_ok=True)
-    if target_dir.exists():
-        shutil.rmtree(target_dir)
-    shutil.copytree(
-        SKILL_ROOT,
-        target_dir,
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store", "runtime"),
-    )
-    if sync_runtime:
-        sync_packaged_canvas_service(
-            resolve_canvas_service_dir(),
-            target_dir / "assets" / "canvas-service",
+    service = Path("assets/canvas-service")
+    for relative in (Path("runtime"), Path(".env"), service / ".env", service / "data", service / "exports"):
+        existing = target_dir / relative
+        if existing.exists() or existing.is_symlink():
+            raise FileExistsError(
+                f"Existing {relative} in {target_dir}. Stop the service, back up the complete "
+                "installation outside this workspace and install into a new workspace. "
+                "For legacy JSON, run migrate.js --backup-dir on an offline copy."
+            )
+
+    # Do not copy a developer's environment, native binaries, or data. Prepare
+    # and verify the new distribution before touching a previous installation.
+    with tempfile.TemporaryDirectory(prefix=".canvas-stage-", dir=target_dir.parent) as stage:
+        candidate = Path(stage) / SKILL_ROOT.name
+        shutil.copytree(
+            SKILL_ROOT,
+            candidate,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store", "runtime",
+                                          "node_modules", ".env", ".env.local", ".env.*.local", "data", "exports"),
         )
-    if install_deps:
-        ensure_canvas_node_runtime(target_dir / "assets" / "canvas-service")
-    if update_agents_hint:
-        update_agents_md(workspace_dir)
+        if sync_runtime:
+            sync_packaged_canvas_service(resolve_canvas_service_dir(), candidate / service)
+        if install_deps:
+            ensure_canvas_node_runtime(candidate / service)
+
+        backup = None
+        if target_dir.exists():
+            if not target_dir.is_dir():
+                raise ValueError(f"Expected a skill directory at {target_dir}")
+            backups = workspace_dir / ".trix-canvas-backups"
+            backups.mkdir(exist_ok=True)
+            backup = Path(tempfile.mkdtemp(prefix="before-install-", dir=backups)) / SKILL_ROOT.name
+            target_dir.rename(backup)
+        try:
+            candidate.rename(target_dir)
+            if update_agents_hint:
+                update_agents_md(workspace_dir)
+        except Exception:
+            if target_dir.exists() and not candidate.exists():
+                target_dir.rename(candidate)
+            if backup:
+                backup.rename(target_dir)
+            raise
+        if backup:
+            print(f"[INFO] Previous installation retained at {backup}", file=sys.stderr)
     return target_dir
 
 

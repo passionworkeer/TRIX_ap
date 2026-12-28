@@ -9,7 +9,6 @@
 
 import Foundation
 import Combine
-import SwiftUI
 
 @MainActor
 final class StudyRoomViewModel: ObservableObject {
@@ -20,6 +19,7 @@ final class StudyRoomViewModel: ObservableObject {
     @Published private(set) var isLoading = false
     @Published var errorMessage: String?
     @Published var selectedDuration = 25
+    @Published var maxMembers = 4
     @Published private(set) var friendCandidates: [FriendStudyCandidate] = []
     @Published private(set) var isLoadingFriends = false
     @Published var entryMode: EntryMode = .selfStudy
@@ -50,45 +50,46 @@ final class StudyRoomViewModel: ObservableObject {
     }
 
     var isHost: Bool {
-        guard let userId = currentUserId, let room = roomState else { return false }
-        return room.hostUserId == userId
+        guard isMemberOfRoom, let userId = currentUserId else { return false }
+        return roomState?.hostUserId == userId
     }
 
-    var remainingSeconds: Int? {
-        guard let timer = roomState?.timer, roomState?.sessionState != .idle else { return nil }
-        if roomState?.sessionState == .resting {
-            return timer.remainingSeconds
-        }
-        return max(0, Int(timer.endsAt.timeIntervalSinceNow))
-    }
+    var remainingSeconds: Int? { roomState?.remainingSeconds(at: Date()) }
 
     var seats: [SeatItem] {
         guard let room = roomState else { return [] }
-        var items = room.members.map(SeatItem.member)
-        while items.count < room.maxMembers {
-            items.append(.empty)
-        }
-        return Array(items.prefix(room.maxMembers))
+        let members = room.members.map(SeatItem.member)
+        // Render actual members, but never allocate an unbounded number of
+        // placeholders for a remote capacity. The creation UI offers up to 50.
+        let visible = min(room.maxMembers, 50)
+        guard visible > members.count else { return members }
+        return members + (members.count..<visible).map(SeatItem.empty)
     }
 
-    private let clawbotChannelService: ClawbotChannelService
-    private let authService: AuthServiceProtocol
+    private let clawbotChannelService: any ClawbotChannelServiceProtocol
+    private let authService: any AuthServiceProtocol
     private let studyService: StudyService
+    private let friends: @MainActor () async throws -> [Friend]
     private var cancellables = Set<AnyCancellable>()
     private var reconnectTask: Task<Void, Never>?
+    private var appeared = false
 
     private var currentUserId: String? {
-        authService.currentUser?.id
+        authService.isLoggedIn ? authService.currentUser?.id : nil
     }
 
     init(
-        clawbotChannelService: ClawbotChannelService? = nil,
-        authService: AuthServiceProtocol? = nil,
-        studyService: StudyService? = nil
+        clawbotChannelService: (any ClawbotChannelServiceProtocol)? = nil,
+        authService: (any AuthServiceProtocol)? = nil,
+        studyService: StudyService? = nil,
+        entryMode: EntryMode = .selfStudy,
+        friends: @escaping @MainActor () async throws -> [Friend] = { try await FriendService.shared.fetchFriends() }
     ) {
         self.clawbotChannelService = clawbotChannelService ?? ClawbotChannelService.shared
         self.authService = authService ?? AuthService.shared
         self.studyService = studyService ?? StudyService.shared
+        self.entryMode = entryMode
+        self.friends = friends
         setupBindings()
     }
 
@@ -97,44 +98,45 @@ final class StudyRoomViewModel: ObservableObject {
     }
 
     func onAppear(initialRoomState: StudyRoomState? = nil) {
-        if let initialRoomState {
-            roomState = initialRoomState
+        if let current = studyService.currentRoomState {
+            apply(current)
+        } else if !appeared, let initialRoomState {
+            // A list item only carries an invitation, not confirmed membership.
+            entryMode = .code
             roomCodeInput = initialRoomState.roomCode
-            updateMemberStatus()
         }
-
-        if let serviceRoomState = studyService.currentRoomState {
-            roomState = serviceRoomState
-            roomCodeInput = serviceRoomState.roomCode
-            updateMemberStatus()
-        }
-
-        Task {
-            try? await clawbotChannelService.connect()
+        appeared = true
+        Task { [weak self] in
+            guard let self else { return }
+            if self.clawbotChannelService.isConnected {
+                await self.refreshRoomState()
+            } else {
+                try? await self.clawbotChannelService.connect()
+            }
         }
     }
 
     func onDisappear() {
-        // Keep service connection alive.
+        reconnectTask?.cancel()
     }
 
     func createRoom() async {
-        guard authService.currentUser != nil else {
+        guard !isLoading else { return }
+        guard let userId = currentUserId else {
             errorMessage = "study.room.error.login.required".localized
             return
         }
-
         isLoading = true
         errorMessage = nil
         defer { isLoading = false }
-
-        let result = await studyService.createStudyRoom(name: "study.room.default.name".localized, maxMembers: 4)
+        let result = await studyService.createStudyRoom(
+            name: "study.room.default.name".localized, maxMembers: maxMembers
+        )
+        guard userId == currentUserId else { return }
         switch result {
         case .success:
             if let state = studyService.currentRoomState {
-                roomState = state
-                roomCodeInput = state.roomCode
-                updateMemberStatus()
+                apply(state)
             } else {
                 errorMessage = "study.room.error.state.sync".localized
             }
@@ -144,112 +146,93 @@ final class StudyRoomViewModel: ObservableObject {
     }
 
     func joinRoomByCode() async {
-        let code = roomCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        guard code.count == 6, code.allSatisfy({ $0.isLetter || $0.isNumber }) else {
+        guard !isLoading else { return }
+        guard let code = StudyRoomCode.normalized(roomCodeInput) else {
             errorMessage = "study.room.error.invalid.code".localized
             return
         }
-
-        guard authService.isLoggedIn else {
+        guard let userId = currentUserId else {
             errorMessage = "study.room.error.login.required".localized
             return
         }
-
         isLoading = true
         errorMessage = nil
         defer { isLoading = false }
-
         let result = await studyService.joinRoom(code)
+        guard userId == currentUserId else { return }
         switch result {
-        case .success(let state):
-            roomState = state
-            roomCodeInput = state.roomCode
-            updateMemberStatus()
+        case .success:
+            apply(studyService.currentRoomState)
         case .failure(let error):
             errorMessage = error.localizedDescription
         }
     }
 
     func joinFriendRoom(_ friend: FriendStudyCandidate) async {
-        guard let roomCode = friend.roomCode else {
+        guard !isLoading else { return }
+        guard friend.inRoom, let code = friend.roomCode else {
             errorMessage = "study.room.error.friend.room.unavailable".localized
             return
         }
-
-        roomCodeInput = roomCode
+        roomCodeInput = code
         await joinRoomByCode()
     }
 
     func leaveRoom() async {
-        guard let roomCode = roomState?.roomCode else { return }
-
+        guard !isLoading, let code = roomState?.roomCode else { return }
         isLoading = true
         errorMessage = nil
         defer { isLoading = false }
-
-        let result = await studyService.leaveRoom(roomCode)
-        switch result {
-        case .success:
-            roomState = nil
-            roomCodeInput = ""
-            isMemberOfRoom = false
-        case .failure(let error):
+        if case .failure(let error) = await studyService.leaveRoom(code) {
             errorMessage = error.localizedDescription
         }
     }
 
     func performHostAction(_ action: StudyRoomHostAction) async {
-        guard let roomCode = roomState?.roomCode else { return }
-
+        guard !isLoading, isHost, let code = roomState?.roomCode else { return }
         isLoading = true
         errorMessage = nil
         defer { isLoading = false }
-
-        switch action {
-        case .startFocus:
-            let result = await studyService.startFocusSession(roomCode: roomCode)
-            if case .failure(let error) = result {
-                errorMessage = error.localizedDescription
-            }
-        case .pause:
-            do {
-                try await studyService.pauseSession(roomCode: roomCode)
-            } catch {
-                errorMessage = error.localizedDescription
-            }
-        case .end:
-            let result = await studyService.endSession(roomCode: roomCode)
-            if case .failure(let error) = result {
-                errorMessage = error.localizedDescription
-            }
-        }
-
-        if let state = studyService.currentRoomState {
-            roomState = state
-            updateMemberStatus()
+        do {
+            try await studyService.performRoomAction(action, code: code, minutes: selectedDuration)
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 
     func refreshRoomState() async {
-        if let serviceRoomState = studyService.currentRoomState {
-            roomState = serviceRoomState
-            updateMemberStatus()
-            return
-        }
-
-        guard let roomCode = roomState?.roomCode, !roomCode.isEmpty else { return }
-
-        let result = await studyService.joinRoom(roomCode)
-        if case .success(let state) = result {
-            roomState = state
-            updateMemberStatus()
+        guard !isLoading, let code = roomState?.roomCode else { return }
+        let result = await studyService.refreshRoomState()
+        if case .failure(let error) = result, roomState?.roomCode == code {
+            errorMessage = error.localizedDescription
         }
     }
 
     func loadFriendCandidates() async {
-        isLoadingFriends = true
+        guard !isLoadingFriends else { return }
         friendCandidates = []
-        isLoadingFriends = false
+        guard let userId = currentUserId else {
+            errorMessage = "study.room.error.login.required".localized
+            return
+        }
+        isLoadingFriends = true
+        defer { isLoadingFriends = false }
+        do {
+            let contacts = try await friends()
+            guard currentUserId == userId else { return }
+            let rooms = try await studyService.fetchStudyRooms().get()
+            guard currentUserId == userId else { return }
+            friendCandidates = contacts.filter { $0.userId == userId }.map { friend in
+                let room = rooms.first { room in room.members.contains { $0.userId == friend.friendId } }
+                return FriendStudyCandidate(
+                    id: friend.friendId, username: friend.name, avatarUrl: friend.avatarUrl,
+                    isStudying: friend.isStudying, inRoom: room != nil,
+                    roomCode: room?.roomCode, memberCount: room?.members.count
+                )
+            }
+        } catch {
+            if currentUserId == userId { errorMessage = error.localizedDescription }
+        }
     }
 
     func clearError() {
@@ -257,37 +240,39 @@ final class StudyRoomViewModel: ObservableObject {
     }
 
     private func setupBindings() {
-        clawbotChannelService.$currentStudyRoomState
+        clawbotChannelService.connectionStatePublisher
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] state in
-                self?.handleRoomStateUpdate(state)
-            }
+            .sink { [weak self] state in self?.handleConnectionStateUpdate(state) }
             .store(in: &cancellables)
 
-        clawbotChannelService.$connectionState
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] state in
-                self?.handleConnectionStateUpdate(state)
-            }
-            .store(in: &cancellables)
-
+        // StudyService reconciles HTTP, WebSocket and logout updates before
+        // publishing. Never overwrite that result with a second channel feed.
         studyService.$currentRoomState
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] state in
-                guard let self, let state else { return }
-                self.roomState = state
-                self.roomCodeInput = state.roomCode
-                self.updateMemberStatus()
-            }
+            .sink { [weak self] state in self?.apply(state) }
             .store(in: &cancellables)
+
+        if let auth = authService as? AuthService {
+            auth.$currentUser.map { $0?.id }.removeDuplicates().dropFirst()
+                .sink { [weak self] _ in
+                    self?.friendCandidates = []
+                    self?.roomCodeInput = ""
+                    self?.errorMessage = nil
+                    self?.apply(nil)
+                }
+                .store(in: &cancellables)
+        }
     }
 
-    private func handleRoomStateUpdate(_ state: StudyRoomState?) {
-        roomState = state
-        if let state {
-            roomCodeInput = state.roomCode
+    private func apply(_ state: StudyRoomState?) {
+        guard let state, let userId = currentUserId, state.members.contains(where: { $0.userId == userId }) else {
+            if roomState != nil { roomCodeInput = "" }
+            roomState = nil
+            isMemberOfRoom = false
+            return
         }
-        updateMemberStatus()
+        roomState = state
+        roomCodeInput = state.roomCode
+        isMemberOfRoom = true
     }
 
     private func handleConnectionStateUpdate(_ state: ClawbotConnectionState) {
@@ -304,13 +289,6 @@ final class StudyRoomViewModel: ObservableObject {
         }
     }
 
-    private func updateMemberStatus() {
-        guard let room = roomState, let userId = currentUserId else {
-            isMemberOfRoom = false
-            return
-        }
-        isMemberOfRoom = room.members.contains { $0.userId == userId }
-    }
 }
 
 struct FriendStudyCandidate: Identifiable {
@@ -325,14 +303,14 @@ struct FriendStudyCandidate: Identifiable {
 
 enum SeatItem: Identifiable {
     case member(StudyRoomMember)
-    case empty
+    case empty(Int)
 
     var id: String {
         switch self {
         case .member(let member):
-            return member.userId
-        case .empty:
-            return "empty-\(UUID().uuidString)"
+            return "member-\(member.userId)"
+        case .empty(let index):
+            return "empty-\(index)"
         }
     }
 }

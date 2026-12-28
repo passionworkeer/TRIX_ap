@@ -1,3 +1,4 @@
+import { PYTHON_EXE } from '../helpers/python.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -19,9 +20,8 @@ test('trix-canvas skill install smoke', async (t) => {
   const workspace = mkdtempSync(join(tmpdir(), 'trix-openclaw-workspace-'));
 
   try {
-    const PY = 'D:/python/python.exe';
     const install = spawnSync(
-      PY,
+      PYTHON_EXE,
       [INSTALL_SCRIPT, '--workspace', workspace],
       { cwd: REPO_ROOT, encoding: 'utf-8' },
     );
@@ -37,6 +37,13 @@ test('trix-canvas skill install smoke', async (t) => {
     assert.equal(existsSync(resolve(skillDir, 'scripts/install_openclaw_skill.py')), true);
     assert.equal(existsSync(resolve(skillDir, 'assets/canvas-service/canvasSecurity.js')), true);
     assert.equal(existsSync(resolve(skillDir, 'assets/canvas-service/server.js')), true);
+    for (const script of ['db.js', 'migrate.js']) {
+      assert.deepEqual(
+        readFileSync(resolve(skillDir, 'assets/canvas-service', script)),
+        readFileSync(resolve(REPO_ROOT, 'packages/trix-canvas-service', script)),
+        `installed ${script} differs from the service`,
+      );
+    }
     assert.equal(existsSync(resolve(skillDir, 'assets/canvas-service/public/canvas.html')), true);
     assert.equal(
       existsSync(resolve(skillDir, 'assets/canvas-service/public/canvas.html.bak')),
@@ -50,7 +57,7 @@ test('trix-canvas skill install smoke', async (t) => {
     );
 
     const help = spawnSync(
-      PY,
+      PYTHON_EXE,
       [resolve(skillDir, 'scripts/start_canvas.py'), '--help'],
       { cwd: REPO_ROOT, encoding: 'utf-8' },
     );

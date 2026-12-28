@@ -8,18 +8,14 @@ import json
 import sys
 from pathlib import Path
 
-from _paths import PACKAGED_SERVICE_DIR, resolve_canvas_service_dir, sync_packaged_canvas_service
-
-SYNC_FILES = (
-    "README.md",
-    "canvasSecurity.js",
-    "package.json",
-    "proxy.js",
-    "relay.js",
-    "server.js",
-    "start-all.js",
-    "public/canvas.html",
+from _paths import (
+    PACKAGED_SERVICE_DIR,
+    SYNC_TOP_LEVEL_FILES,
+    resolve_canvas_service_dir,
+    sync_packaged_canvas_service,
 )
+
+SYNC_FILES = (*SYNC_TOP_LEVEL_FILES, "public/canvas.html", "public/canvas.js")
 
 
 def file_sha1(path: Path) -> str:

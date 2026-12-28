@@ -18,6 +18,9 @@ enum StudyError: Error, LocalizedError, Equatable {
     case notAuthenticated
     case roomNotFound
     case roomFull
+    case roomBusy
+    case roomAlreadyActive
+    case invalidRoomState
     case notRoomHost
     case noActiveSession
     case sessionAlreadyActive
@@ -32,9 +35,15 @@ enum StudyError: Error, LocalizedError, Equatable {
         case .notAuthenticated:
             return "You must be logged in to access study features"
         case .roomNotFound:
-            return "Study room not found"
+            return "study.room.error.not.found".localized
         case .roomFull:
-            return "This study room is full"
+            return "study.room.error.full".localized
+        case .roomBusy:
+            return "study.room.error.busy".localized
+        case .roomAlreadyActive:
+            return "study.room.error.leave.first".localized
+        case .invalidRoomState:
+            return "study.room.error.invalid.state".localized
         case .notRoomHost:
             return "Only the room host can perform this action"
         case .noActiveSession:
@@ -46,7 +55,7 @@ enum StudyError: Error, LocalizedError, Equatable {
         case .webSocketNotConnected:
             return "WebSocket connection not established"
         case .invalidRoomCode:
-            return "Invalid room code"
+            return "study.room.error.invalid.code".localized
         case .syncFailed:
             return "Failed to sync offline sessions"
         case .unknown(let error):
@@ -60,6 +69,9 @@ enum StudyError: Error, LocalizedError, Equatable {
         case (.notAuthenticated, .notAuthenticated),
              (.roomNotFound, .roomNotFound),
              (.roomFull, .roomFull),
+             (.roomBusy, .roomBusy),
+             (.roomAlreadyActive, .roomAlreadyActive),
+             (.invalidRoomState, .invalidRoomState),
              (.notRoomHost, .notRoomHost),
              (.noActiveSession, .noActiveSession),
              (.sessionAlreadyActive, .sessionAlreadyActive),
@@ -181,11 +193,15 @@ final class StudyService: ObservableObject, StudyServiceProtocol {
     /// Timer start date for accurate time tracking
     private var sessionStartDate: Date?
 
-    /// Current session ID (for Supabase updates)
-    private var currentSessionId: String?
-
-    /// Current room code if in a room
-    private var currentRoomCode: String?
+    private var currentRoomCode: String? { currentRoomState?.roomCode }
+    private var roomOwnerId: String?
+    private var roomRevision = UUID()
+    private var changingRoom = false
+    private var changingSession = false
+    private var sessionRoomCode: String?
+    private var signedInUserId: String? {
+        authService.isLoggedIn ? authService.currentUser?.id : nil
+    }
 
     /// Offline session storage key
     private let offlineSessionsKey = "study_offline_sessions"
@@ -216,6 +232,23 @@ final class StudyService: ObservableObject, StudyServiceProtocol {
         self.studySupabase = studySupabase ?? SupabaseService.shared
 
         loadPendingOfflineSessions()
+        self.clawbotChannelService.studyRoomStatePublisher
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] state in self?.receiveRoomChange(state) }
+            .store(in: &cancellables)
+        if let auth = self.authService as? AuthService {
+            auth.$currentUser
+                .map { $0?.id }
+                .removeDuplicates()
+                .dropFirst()
+                .sink { [weak self] _ in
+                    self?.clearRoom()
+                    self?.studyRooms = []
+                    self?.resetSession()
+                }
+                .store(in: &cancellables)
+        }
     }
 
     deinit {
@@ -225,357 +258,275 @@ final class StudyService: ObservableObject, StudyServiceProtocol {
 
     // MARK: - Public Methods - Study Rooms
 
-    /// Fetch all available study rooms
-    /// - Returns: StudyResult containing the list of study rooms
-    func fetchStudyRooms() async -> StudyResult<[StudyRoom]> {
-        guard authService.isLoggedIn else {
-            let error = StudyError.notAuthenticated
-            lastError = error
-            return .failure(error)
-        }
+    private func fail<T>(_ error: StudyError) -> StudyResult<T> {
+        lastError = error
+        return .failure(error)
+    }
 
+    private func clearRoom() {
+        roomRevision = UUID()
+        roomOwnerId = nil
+        currentRoomState = nil
+    }
+
+    private func receiveRoomChange(_ state: StudyRoomState?) {
+        guard let active = currentRoomState else { return }
+        guard let state, let userId = signedInUserId, roomOwnerId == userId else {
+            clearRoom()
+            return
+        }
+        guard state.roomCode == active.roomCode, state.version >= active.version,
+              state.version != active.version || state.updatedAt >= active.updatedAt else { return }
+        guard state.members.contains(where: { $0.userId == userId }) else {
+            clearRoom()
+            return
+        }
+        currentRoomState = state
+    }
+
+    /// A list must never implicitly join the viewer to any of the returned rooms.
+    func fetchStudyRooms() async -> StudyResult<[StudyRoom]> {
+        guard let userId = signedInUserId else { return fail(.notAuthenticated) }
         isLoadingRooms = true
         lastError = nil
-
+        defer { isLoadingRooms = false }
         do {
-            // Fetch rooms from API
-            let rooms: [StudyRoom] = try await apiClient.get(.studySessions)
-
+            let states = try await clawbotChannelService.listStudyRooms()
+            guard userId == signedInUserId else { return .failure(.notAuthenticated) }
+            let rooms = states.map(convertRoomStateToRoom)
             studyRooms = rooms
-            isLoadingRooms = false
-
             return .success(rooms)
-
-        } catch let error as NetworkError {
-            isLoadingRooms = false
-            let studyError = mapNetworkError(error)
-            lastError = studyError
-            return .failure(studyError)
         } catch {
-            isLoadingRooms = false
-            let studyError = StudyError.unknown(underlying: error)
-            lastError = studyError
-            return .failure(studyError)
+            return fail(mapClawbotError(error))
         }
     }
 
-    /// Create a new study room
-    /// - Parameters:
-    ///   - name: Room name
-    ///   - maxMembers: Maximum number of members (default: 4)
-    /// - Returns: StudyResult containing the created room
     func createStudyRoom(name: String, maxMembers: Int = 4) async -> StudyResult<StudyRoom> {
-        guard authService.isLoggedIn else {
-            let error = StudyError.notAuthenticated
-            lastError = error
-            return .failure(error)
+        // The native protocol accepts a capacity and creator, but has no room title.
+        let result = await enterRoom(code: nil, maxMembers: maxMembers)
+        return result.map(convertRoomStateToRoom)
+    }
+
+    func joinStudyRoom(roomCode: String) async -> StudyResult<StudyRoomState> {
+        guard authService.isLoggedIn else { return fail(.notAuthenticated) }
+        guard let code = StudyRoomCode.normalized(roomCode) else { return fail(.invalidRoomCode) }
+        return await enterRoom(code: code, maxMembers: nil)
+    }
+
+    private func enterRoom(code: String?, maxMembers: Int?) async -> StudyResult<StudyRoomState> {
+        guard let user = authService.currentUser, user.id == signedInUserId else { return fail(.notAuthenticated) }
+        guard !changingRoom else { return fail(.roomBusy) }
+        if let currentRoomCode {
+            guard code == currentRoomCode else { return fail(.roomAlreadyActive) }
+            return await refreshRoomState()
         }
 
-        guard let user = authService.currentUser else {
-            let error = StudyError.notAuthenticated
-            lastError = error
-            return .failure(error)
-        }
-
+        changingRoom = true
         lastError = nil
-
-        // Use ClawbotChannelService (HTTP API) to create room - same as Web
+        defer { changingRoom = false }
+        let revision = roomRevision
+        let displayName = user.displayName ?? user.username ?? "User"
         do {
-            let roomState = try await clawbotChannelService.createStudyRoom(
-                displayName: user.displayName ?? user.username ?? "User",
-                avatarUrl: user.avatarUrl,
-                maxMembers: maxMembers
-            )
-
-            // Convert StudyRoomState to StudyRoom
-            let room = convertRoomStateToRoom(roomState)
-
-            await MainActor.run {
-                self.currentRoomState = roomState
-                self.currentRoomCode = roomState.roomCode
+            let room: StudyRoomState
+            if let code {
+                room = try await clawbotChannelService.joinStudyRoom(
+                    roomCode: code, displayName: displayName, avatarUrl: user.avatarUrl
+                )
+            } else {
+                room = try await clawbotChannelService.createStudyRoom(
+                    displayName: displayName, avatarUrl: user.avatarUrl, maxMembers: maxMembers
+                )
             }
-
+            guard signedInUserId == user.id, revision == roomRevision else { return .failure(.notAuthenticated) }
+            guard let returned = StudyRoomCode.normalized(room.roomCode),
+                  returned == room.roomCode, code.map({ $0 == returned }) ?? (room.hostUserId == user.id),
+                  room.members.contains(where: { $0.userId == user.id }) else {
+                return fail(.invalidRoomState)
+            }
+            roomRevision = UUID()
+            roomOwnerId = user.id
+            currentRoomState = room
             return .success(room)
         } catch {
-            let studyError = mapClawbotError(error)
-            await MainActor.run {
-                self.lastError = studyError
-            }
-            return .failure(studyError)
+            return fail(mapClawbotError(error))
         }
     }
 
-    /// Join a study room
-    /// - Parameter roomCode: The room code to join
-    /// - Returns: StudyResult containing the room state
-    func joinStudyRoom(roomCode: String) async -> StudyResult<StudyRoomState> {
-        guard authService.isLoggedIn else {
-            let error = StudyError.notAuthenticated
-            lastError = error
-            return .failure(error)
-        }
-
-        guard let user = authService.currentUser else {
-            let error = StudyError.notAuthenticated
-            lastError = error
-            return .failure(error)
-        }
-
-        lastError = nil
-
-        // Validate room code format (6 characters)
-        let trimmedCode = roomCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        guard trimmedCode.count == 6 else {
-            let error = StudyError.invalidRoomCode
-            lastError = error
-            return .failure(error)
-        }
-
-        // Use ClawbotChannelService (HTTP API) to join room - same as Web
-        do {
-            let roomState = try await clawbotChannelService.joinStudyRoom(
-                roomCode: trimmedCode,
-                displayName: user.displayName ?? user.username ?? "User",
-                avatarUrl: user.avatarUrl
-            )
-
-            await MainActor.run {
-                self.currentRoomState = roomState
-                self.currentRoomCode = roomState.roomCode
-            }
-
-            return .success(roomState)
-        } catch {
-            let studyError = mapClawbotError(error)
-            await MainActor.run {
-                self.lastError = studyError
-            }
-            return .failure(studyError)
-        }
-    }
-
-    /// Leave the current study room
-    /// - Returns: StudyResult indicating success or failure
     func leaveStudyRoom() async -> StudyResult<Void> {
-        guard authService.isLoggedIn else {
-            let error = StudyError.notAuthenticated
-            lastError = error
-            return .failure(error)
-        }
-
+        guard let userId = signedInUserId, roomOwnerId == userId else { return fail(.notAuthenticated) }
+        guard let code = currentRoomCode else { return fail(.roomNotFound) }
+        guard !changingRoom, !changingSession else { return fail(.roomBusy) }
+        changingRoom = true
+        defer { changingRoom = false }
         lastError = nil
-
-        // End active session if any
-        if isActiveSession {
-            _ = await endStudySession()
+        let revision = roomRevision
+        if isActiveSession, sessionRoomCode == code, case .failure(let error) = await endStudySession() {
+            return fail(error)
         }
-
-        // Use ClawbotChannelService (Socket.IO) to leave room - same as Web
+        guard signedInUserId == userId, revision == roomRevision else { return .failure(.invalidRoomState) }
         do {
-            try await clawbotChannelService.leaveStudyRoom(roomCode: currentRoomCode)
-
-            await MainActor.run {
-                self.currentRoomState = nil
-                self.currentRoomCode = nil
-            }
-
+            try await clawbotChannelService.leaveStudyRoom(roomCode: code)
+            if revision == roomRevision { clearRoom() }
             return .success(())
         } catch {
-            let studyError = mapClawbotError(error)
-            await MainActor.run {
-                self.lastError = studyError
-                // Even if API call fails, clear local state
-                self.currentRoomState = nil
-                self.currentRoomCode = nil
+            // A failed leave remains retryable. A matching deletion event can
+            // independently close the room while the HTTP request is in flight.
+            return fail(mapClawbotError(error))
+        }
+    }
+
+    /// Reconnection is a read. A repeated POST /join changes version and resets member status.
+    func refreshRoomState() async -> StudyResult<StudyRoomState> {
+        guard let code = currentRoomCode else { return .failure(.roomNotFound) }
+        guard let userId = signedInUserId, roomOwnerId == userId else { return fail(.notAuthenticated) }
+        let revision = roomRevision
+        do {
+            let room = try await clawbotChannelService.getStudyRoom(roomCode: code)
+            guard signedInUserId == userId, revision == roomRevision, room.roomCode == code else {
+                return .failure(.invalidRoomState)
             }
-            return .failure(studyError)
+            receiveRoomChange(room)
+            guard let currentRoomState else { return .failure(.roomNotFound) }
+            return .success(currentRoomState)
+        } catch {
+            guard revision == roomRevision else { return .failure(.roomNotFound) }
+            let failure = mapClawbotError(error)
+            if failure == .roomNotFound { clearRoom() }
+            return fail(failure)
+        }
+    }
+
+    private func sendHostAction(_ action: StudyRoomHostAction, code: String, minutes: Int? = nil) async throws {
+        guard code == currentRoomCode, let userId = signedInUserId,
+              userId == roomOwnerId, isRoomHost else { throw StudyError.notRoomHost }
+        let revision = roomRevision
+        do {
+            let state = try await clawbotChannelService.hostActionStudyRoom(
+                roomCode: code, action: action, durationMinutes: minutes
+            )
+            guard state.roomCode == code, revision == roomRevision, userId == signedInUserId else {
+                throw StudyError.invalidRoomState
+            }
+            receiveRoomChange(state)
+            guard currentRoomState != nil else { throw StudyError.roomNotFound }
+        } catch {
+            throw mapClawbotError(error)
         }
     }
 
     // MARK: - Public Methods - Study Sessions
 
-    /// Start a study session in a room
-    /// - Parameter roomCode: The room code (optional if already in a room)
-    /// - Returns: StudyResult containing the started session
-    func startStudySession(roomCode: String) async -> StudyResult<StudySession> {
-        guard authService.isLoggedIn else {
-            let error = StudyError.notAuthenticated
-            lastError = error
-            return .failure(error)
-        }
-
-        guard let user = authService.currentUser else {
-            let error = StudyError.notAuthenticated
-            lastError = error
-            return .failure(error)
-        }
-
-        guard !isActiveSession else {
-            let error = StudyError.sessionAlreadyActive
-            lastError = error
-            return .failure(error)
-        }
-
-        let targetRoomCode = roomCode
-
-        lastError = nil
-
-        do {
-            // Create session via Supabase directly
-            let sessionId = try await studySupabase.createStudySession(subject: "自习")
-            let startDate = Date()
-
-            // Create local session object
-            let session = StudySession(
-                id: sessionId,
-                userId: user.id,
-                duration: 0,
-                startedAt: startDate,
-                endedAt: nil,
-                earnedPoints: nil,
-                isCompleted: false,
-                subject: "自习",
-                notes: nil,
-                createdAt: startDate
-            )
-
-            // Start timer
-            startSessionTimer()
-
-            // Update state
-            currentSession = session
-            isActiveSession = true
-            sessionState = .focusing
-            sessionStartDate = startDate
-
-            // Notify room members if host
-            if let roomState = currentRoomState,
-               roomState.hostUserId == user.id {
-                Task {
-                    try? await clawbotChannelService.hostActionStudyRoom(
-                        roomCode: targetRoomCode,
-                        action: .startFocus
-                    )
-                }
+    /// The room can already be running after a restart, without a local
+    /// personal history row. Its host must still be able to pause or end it.
+    func performRoomAction(_ action: StudyRoomHostAction, code: String, minutes: Int) async throws {
+        guard isRoomHost, currentRoomCode == code else { throw StudyError.notRoomHost }
+        guard !changingSession, !changingRoom else { throw StudyError.roomBusy }
+        switch action {
+        case .startFocus:
+            if isActiveSession, sessionRoomCode == code, sessionState == .paused {
+                try await resumeSession(roomCode: code, minutes: minutes)
+            } else {
+                _ = try await startStudySession(roomCode: code, minutes: minutes).get()
             }
-
-            return .success(session)
-
-        } catch let error as StudyError {
-            lastError = error
-            return .failure(error)
-        } catch {
-            let studyError = StudyError.networkError(underlying: error)
-            lastError = studyError
-            return .failure(studyError)
+        case .pause, .end:
+            if isActiveSession, sessionRoomCode == code {
+                if action == .pause {
+                    try await pauseSession(roomCode: code)
+                } else {
+                    _ = try await endStudySession().get()
+                }
+            } else {
+                changingSession = true
+                defer { changingSession = false }
+                try await sendHostAction(action, code: code)
+            }
         }
     }
 
-    /// End the current study session
-    /// - Returns: StudyResult containing the completed session
-    func endStudySession() async -> StudyResult<StudySession> {
-        guard authService.isLoggedIn else {
-            let error = StudyError.notAuthenticated
-            lastError = error
-            return .failure(error)
-        }
+    func startStudySession(roomCode: String) async -> StudyResult<StudySession> {
+        await startStudySession(roomCode: roomCode, minutes: nil)
+    }
 
-        guard isActiveSession else {
-            let error = StudyError.noActiveSession
-            lastError = error
-            return .failure(error)
-        }
-
-        guard let session = currentSession else {
-            let error = StudyError.noActiveSession
-            lastError = error
-            return .failure(error)
-        }
-
+    private func startStudySession(roomCode: String, minutes: Int?) async -> StudyResult<StudySession> {
+        guard let userId = signedInUserId else { return fail(.notAuthenticated) }
+        guard !changingSession, !changingRoom else { return fail(.roomBusy) }
+        guard !isActiveSession else { return fail(.sessionAlreadyActive) }
+        guard roomCode.isEmpty || currentRoomCode == roomCode else { return fail(.roomNotFound) }
+        changingSession = true
+        defer { changingSession = false }
         lastError = nil
-
-        // Stop timer
-        stopSessionTimer()
-
-        // Calculate final duration
-        let duration = Int(currentFocusTime / 60) // Convert to minutes
-
+        let revision = roomRevision
         do {
-            // Update session via Supabase directly
-            if let sessionId = currentSession?.id {
-                try await studySupabase.updateStudySession(
-                    sessionId: sessionId,
-                    duration: duration
-                )
+            if !roomCode.isEmpty, isRoomHost {
+                try await sendHostAction(.startFocus, code: roomCode, minutes: minutes)
             }
-
-            let endDate = Date()
-
-            // Create updated session object
-            let updatedSession = StudySession(
-                id: session.id,
-                userId: session.userId,
-                duration: duration,
-                startedAt: session.startedAt,
-                endedAt: endDate,
-                earnedPoints: nil,
-                isCompleted: true,
-                subject: session.subject,
-                notes: session.notes,
-                createdAt: session.createdAt
+            let sessionId = try await studySupabase.createStudySession(subject: "自习")
+            guard signedInUserId == userId, revision == roomRevision else { return .failure(.invalidRoomState) }
+            let start = Date()
+            let session = StudySession(
+                id: sessionId, userId: userId, duration: 0, startedAt: start, endedAt: nil,
+                earnedPoints: nil, isCompleted: false, subject: "自习", notes: nil, createdAt: start
             )
-
-            // Update state
-            currentSession = updatedSession
-            isActiveSession = false
-            sessionState = .idle
+            currentSession = session
+            sessionRoomCode = roomCode
+            isActiveSession = true
             currentFocusTime = 0
-            sessionStartDate = nil
-
-            // Notify room members if host
-            if let user = authService.currentUser,
-               let roomCode = currentRoomCode,
-               let roomState = currentRoomState,
-               roomState.hostUserId == user.id {
-                Task {
-                    try? await clawbotChannelService.hostActionStudyRoom(
-                        roomCode: roomCode,
-                        action: .end
-                    )
-                }
-            }
-
-            return .success(updatedSession)
-
-        } catch let error as StudyError {
-            // Even if API fails, save session locally for later sync
-            saveOfflineSession(session: session, duration: duration)
-
-            // Clear local state
-            currentSession = nil
-            isActiveSession = false
-            sessionState = .idle
-            currentFocusTime = 0
-            sessionStartDate = nil
-
-            lastError = error
-            return .failure(error)
+            sessionState = .focusing
+            sessionStartDate = start
+            startSessionTimer()
+            return .success(session)
         } catch {
-            let studyError = StudyError.networkError(underlying: error)
-
-            // Save session locally for later sync
-            saveOfflineSession(session: session, duration: duration)
-
-            // Clear local state
-            currentSession = nil
-            isActiveSession = false
-            sessionState = .idle
-            currentFocusTime = 0
-            sessionStartDate = nil
-
-            lastError = studyError
-            return .failure(studyError)
+            return fail(mapClawbotError(error))
         }
+    }
+
+    func endStudySession() async -> StudyResult<StudySession> {
+        guard let userId = signedInUserId else { return fail(.notAuthenticated) }
+        guard !changingSession else { return fail(.roomBusy) }
+        guard isActiveSession, let session = currentSession,
+              session.userId == userId else { return fail(.noActiveSession) }
+        changingSession = true
+        defer { changingSession = false }
+        lastError = nil
+        if let code = sessionRoomCode, code == currentRoomCode, isRoomHost {
+            do {
+                try await sendHostAction(.end, code: code)
+            } catch {
+                // Keep the clock and retry controls available when the host
+                // request did not complete.
+                return fail(mapClawbotError(error))
+            }
+        }
+        updateSessionTime()
+        stopSessionTimer()
+        let duration = Int(currentFocusTime / 60)
+        do {
+            try await studySupabase.updateStudySession(sessionId: session.id, duration: duration)
+            guard signedInUserId == userId else { return .failure(.notAuthenticated) }
+            let completed = StudySession(
+                id: session.id, userId: userId, duration: duration, startedAt: session.startedAt,
+                endedAt: Date(), earnedPoints: nil, isCompleted: true, subject: session.subject,
+                notes: session.notes, createdAt: session.createdAt
+            )
+            resetSession()
+            currentSession = completed
+            return .success(completed)
+        } catch {
+            guard signedInUserId == userId else { return .failure(.notAuthenticated) }
+            saveOfflineSession(session: session, duration: duration)
+            resetSession()
+            return fail(mapClawbotError(error))
+        }
+    }
+
+    private func resetSession() {
+        stopSessionTimer()
+        isActiveSession = false
+        currentSession = nil
+        sessionRoomCode = nil
+        sessionState = .idle
+        currentFocusTime = 0
+        sessionStartDate = nil
     }
 
     // MARK: - Public Methods - Statistics
@@ -668,46 +619,24 @@ final class StudyService: ObservableObject, StudyServiceProtocol {
 
     // MARK: - Public Methods - Timer Control
 
-    /// Pause the current study session
-    func pauseSession() {
-        guard isActiveSession else { return }
-
+    private func pauseSession() {
+        updateSessionTime()
         stopSessionTimer()
         sessionState = .paused
-
-        // Notify room members if host
-        if let user = authService.currentUser,
-           let roomCode = currentRoomCode,
-           let roomState = currentRoomState,
-           roomState.hostUserId == user.id {
-            Task {
-                try? await clawbotChannelService.hostActionStudyRoom(
-                    roomCode: roomCode,
-                    action: .pause
-                )
-            }
-        }
     }
 
-    /// Resume the paused study session
-    func resumeSession() {
-        guard isActiveSession else { return }
-
-        startSessionTimer()
-        sessionState = .focusing
-
-        // Notify room members if host
-        if let user = authService.currentUser,
-           let roomCode = currentRoomCode,
-           let roomState = currentRoomState,
-           roomState.hostUserId == user.id {
-            Task {
-                try? await clawbotChannelService.hostActionStudyRoom(
-                    roomCode: roomCode,
-                    action: .startFocus
-                )
-            }
+    private func resumeSession(roomCode: String, minutes: Int?) async throws {
+        guard !changingSession else { throw StudyError.roomBusy }
+        guard isActiveSession, sessionRoomCode == roomCode, currentSession?.userId == signedInUserId,
+              sessionState == .paused else { throw StudyError.noActiveSession }
+        changingSession = true
+        defer { changingSession = false }
+        if currentRoomCode == roomCode, isRoomHost {
+            try await sendHostAction(.startFocus, code: roomCode, minutes: minutes)
         }
+        sessionStartDate = Date().addingTimeInterval(-currentFocusTime)
+        sessionState = .focusing
+        startSessionTimer()
     }
 
     // MARK: - Protocol Conformance Methods
@@ -719,6 +648,7 @@ final class StudyService: ObservableObject, StudyServiceProtocol {
 
     /// Leave a study room (alias for leaveStudyRoom)
     func leaveRoom(_ roomCode: String) async -> StudyResult<Void> {
+        guard currentRoomCode == roomCode else { return fail(.roomNotFound) }
         return await leaveStudyRoom()
     }
 
@@ -729,17 +659,26 @@ final class StudyService: ObservableObject, StudyServiceProtocol {
 
     /// End a session with room code (alias for endStudySession)
     func endSession(roomCode: String) async -> StudyResult<StudySession> {
+        guard sessionRoomCode == roomCode else { return fail(.noActiveSession) }
         return await endStudySession()
     }
 
     /// Pause session with room code
     func pauseSession(roomCode: String) async throws {
+        guard !changingSession else { throw StudyError.roomBusy }
+        guard isActiveSession, sessionRoomCode == roomCode, currentSession?.userId == signedInUserId,
+              sessionState == .focusing else { throw StudyError.noActiveSession }
+        changingSession = true
+        defer { changingSession = false }
+        if currentRoomCode == roomCode, isRoomHost {
+            try await sendHostAction(.pause, code: roomCode)
+        }
         pauseSession()
     }
 
     /// Resume session with room code
     func resumeSession(roomCode: String) async throws {
-        resumeSession()
+        try await resumeSession(roomCode: roomCode, minutes: nil)
     }
 
     /// Get study stats (alias for fetchStudyStats)
@@ -793,10 +732,8 @@ final class StudyService: ObservableObject, StudyServiceProtocol {
 
     /// Update the session time
     private func updateSessionTime() {
-        guard let startDate = sessionStartDate else { return }
-
-        let elapsed = Date().timeIntervalSince(startDate)
-        currentFocusTime = elapsed
+        guard isActiveSession, sessionState == .focusing, let startDate = sessionStartDate else { return }
+        currentFocusTime = max(0, Date().timeIntervalSince(startDate))
     }
 
     // MARK: - Private Methods - Offline Storage
@@ -889,17 +826,19 @@ final class StudyService: ObservableObject, StudyServiceProtocol {
 
     /// Map Clawbot errors to study errors
     private func mapClawbotError(_ error: any Error) -> StudyError {
-        // If it's a ClawbotError, extract message
+        if let studyError = error as? StudyError { return studyError }
+        if let networkError = error as? NetworkError { return mapNetworkError(networkError) }
         if let clawError = error as? ClawbotError {
             switch clawError {
             case .notConnected:
                 return .webSocketNotConnected
-            case .notPaired:
+            case .notPaired, .userNotLoggedIn:
                 return .notAuthenticated
             case .messageFailed(let message):
-                if message.contains("not found") {
+                if message == "Only host can perform this action" { return .notRoomHost }
+                if message == "HTTP 404" || message.localizedCaseInsensitiveContains("not found") {
                     return .roomNotFound
-                } else if message.contains("full") {
+                } else if message.localizedCaseInsensitiveContains("full") {
                     return .roomFull
                 }
                 return .unknown(underlying: error)
@@ -911,58 +850,6 @@ final class StudyService: ObservableObject, StudyServiceProtocol {
         }
         // For other errors, wrap in networkError
         return .networkError(underlying: error)
-    }
-
-    /// Convert ClawbotStudyRoomState to StudyRoom
-    private func convertClawbotRoomStateToRoom(_ state: ClawbotStudyRoomState) -> StudyRoom {
-        let members = state.participants.map { participant in
-            StudyRoomMember(
-                userId: participant.userId,
-                displayName: participant.displayName,
-                avatarUrl: participant.avatarUrl,
-                joinedAt: participant.joinedAt ?? Date(),
-                lastActiveAt: participant.joinedAt ?? Date(),
-                status: .online
-            )
-        }
-
-        return StudyRoom(
-            id: state.roomCode,
-            roomCode: state.roomCode,
-            name: state.roomName,
-            hostUserId: state.hostId,
-            maxMembers: 4, // Default max members
-            members: members,
-            sessionState: StudyRoomSessionState(rawValue: state.status) ?? .idle,
-            createdAt: state.createdAt ?? Date(),
-            updatedAt: state.createdAt ?? Date()
-        )
-    }
-
-    /// Convert ClawbotStudyRoomState to StudyRoomState
-    private func convertClawbotRoomStateToStudyRoomState(_ state: ClawbotStudyRoomState) -> StudyRoomState {
-        let members = state.participants.map { participant in
-            StudyRoomMember(
-                userId: participant.userId,
-                displayName: participant.displayName,
-                avatarUrl: participant.avatarUrl,
-                joinedAt: participant.joinedAt ?? Date(),
-                lastActiveAt: participant.joinedAt ?? Date(),
-                status: .online
-            )
-        }
-
-        return StudyRoomState(
-            roomCode: state.roomCode,
-            hostUserId: state.hostId,
-            sessionState: StudyRoomSessionState(rawValue: state.status) ?? .idle,
-            members: members,
-            maxMembers: 4,
-            version: 1,
-            createdAt: state.createdAt ?? Date(),
-            updatedAt: state.createdAt ?? Date(),
-            timer: nil
-        )
     }
 
     /// Convert StudyRoomState to StudyRoom
@@ -1022,14 +909,6 @@ extension StudyService {
         lastError = nil
     }
 
-    /// Refresh current room state
-    func refreshRoomState() async -> StudyResult<StudyRoomState> {
-        guard let roomCode = currentRoomCode else {
-            return .failure(.roomNotFound)
-        }
-
-        return await joinStudyRoom(roomCode: roomCode)
-    }
 }
 
 // MARK: - AsyncStream Support (iOS 16+)

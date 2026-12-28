@@ -283,15 +283,41 @@
     "online": "オンライン",
     "inviteSent": "{{name}} さんを学習に招待しました"
   },
-  "common": {
-    "loading": "読み込み中...",
-    "error": "エラー",
-    "success": "成功",
-    "cancel": "キャンセル",
-    "confirm": "確認",
-    "save": "保存",
-    "edit": "編集",
-    "delete": "削除",
-    "close": "閉じる"
+  "snapshot": {
+    "title": "スナップショット",
+    "snapshotAnalysis": "写真を分析",
+    "backToCamera": "カメラに戻る",
+    "noImage": "画像なし",
+    "promptHint": "分析方法を選ぶと指示文が入力されます",
+    "prompt": "指示文",
+    "promptPlaceholder": "分析方法を選ぶか指示文を入力してください",
+    "retake": "撮り直す",
+    "confirmAnalysis": "分析に進む",
+    "sendToClawbot": "Clawbot に送信",
+    "switchCamera": "カメラを切り替える",
+    "takePhoto": "タップして撮影",
+    "capturing": "撮影中...",
+    "photoReady": "撮影完了",
+    "uploadImage": "画像をアップロード",
+    "realTime": "ライブ",
+    "demo": "デモ",
+    "switchedToDemo": "デモモードに切り替えました",
+    "identify": "画像の内容を説明",
+    "extractText": "文字を抽出",
+    "generateStudyPoints": "学習の要点を整理",
+    "nextSteps": "次の行動を提案",
+    "cameraError": "カメラエラー",
+    "cannotGetCamera": "カメラを利用できません。アクセス権を確認してください",
+    "takePhotoFirst": "先に写真を撮影してください",
+    "noPhotoToUpload": "写真がありません。撮り直してください",
+    "selectActionFirst": "分析方法を選ぶか指示文を入力してください",
+    "sessionChanged": "会話が変更されました。戻って撮り直してください。",
+    "sendFailed": "写真を送信できませんでした。もう一度お試しください。",
+    "prompts": {
+      "identify": "この画像の主題、主な物体、想定される場面を詳しく説明してください。",
+      "extractText": "画像から読める文字をすべて抽出し、構成に沿って整理してください。",
+      "generateStudyPoints": "画像から学べる要点を3〜5個にまとめてください。",
+      "nextSteps": "この画像を踏まえて、次に取れる具体的な行動を提案してください。"
+    }
   }
 }

@@ -24,6 +24,9 @@ for (const p of envPaths) {
 // Playwright E2E: required for electron.launch() CDP protocol
 // Without this, Runtime.evaluate("__playwright_run()") hangs forever in the packaged app
 // Use app.whenReady() which resolves immediately if already ready
+declare global {
+  var __playwright_run: () => Promise<void>;
+}
 globalThis.__playwright_run = async () => {
   await app.whenReady();
 };

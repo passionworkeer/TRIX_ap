@@ -65,8 +65,8 @@ def start(
     env["CANVAS_HOST"] = effective_host
     env["CANVAS_PORT"] = effective_port
     env["CANVAS_BASE_URL"] = effective_base_url
-    env.setdefault("CANVAS_DATA_DIR", str(default_canvas_data_dir()))
-    env.setdefault("CANVAS_EXPORT_DIR", str(default_canvas_export_dir()))
+    env["CANVAS_DATA_DIR"] = str(default_canvas_data_dir())
+    env["CANVAS_EXPORT_DIR"] = str(default_canvas_export_dir())
     env.setdefault("CANVAS_AUTH_TOKEN_FILE", str(Path(env["CANVAS_DATA_DIR"]) / ".canvas-access-token"))
     env.setdefault("PROXY_HOST", "127.0.0.1")
     command = ["node", "start-all.js" if with_proxy else "server.js"]
@@ -92,7 +92,7 @@ def start(
     if open_browser:
         webbrowser.open(f"{env['CANVAS_BASE_URL']}/canvas")
 
-    proc.wait()
+    return proc.wait()
 
 
 if __name__ == "__main__":
@@ -108,4 +108,4 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
-    start(args.port, args.host, args.base_url or None, args.open, args.with_proxy)
+    sys.exit(start(args.port, args.host, args.base_url or None, args.open, args.with_proxy))

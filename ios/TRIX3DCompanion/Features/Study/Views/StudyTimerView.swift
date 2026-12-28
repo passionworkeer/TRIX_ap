@@ -30,7 +30,7 @@ extension StudyTimerView {
         let metadata: [String: String] = [
             "source": "study_session",
             "duration_minutes": "\(actualStudyDuration)",
-            "room_code": roomState.roomCode
+            "room_code": roomCode
         ]
 
         let result = await pointsService.addPoints(
@@ -59,7 +59,13 @@ struct StudyTimerView: View {
 
     // MARK: - State
 
-    @Binding var roomState: StudyRoomState
+    private let room: Binding<StudyRoomState>?
+    private let followsRoom: Bool
+    private var roomCode: String { room?.wrappedValue.roomCode ?? "" }
+    @State private var actionPending = false
+    @State private var timerError: String?
+    @State private var deadline: Date?
+    @State private var notificationId = UUID().uuidString
     @State private var timerState: TimerState = .idle
     @State private var remainingSeconds: Int = 0
     @State private var totalSeconds: Int = 0
@@ -82,17 +88,19 @@ struct StudyTimerView: View {
     // MARK: - Initialization
 
     init(
-        roomState: Binding<StudyRoomState>,
-        studyService: (any StudyServiceProtocol)? = nil
+        roomState: Binding<StudyRoomState>? = nil,
+        studyService: (any StudyServiceProtocol)? = nil,
+        followsRoom: Bool = false,
+        soloMinutes: Int = 25
     ) {
-        self._roomState = roomState
+        self.room = roomState
+        self.followsRoom = followsRoom
         self.studyService = studyService ?? StudyService.shared
-
-        // Initialize timer state from room state
-        self._remainingSeconds = State(initialValue: roomState.wrappedValue.timer?.remainingSeconds ?? 0)
-        let initialDuration = roomState.wrappedValue.timer?.durationSeconds ?? 1500
-        self._totalSeconds = State(initialValue: initialDuration)
-        self._focusDurationMinutes = State(initialValue: max(1, initialDuration / 60))
+        let state = roomState?.wrappedValue
+        let duration = state?.timer?.durationSeconds ?? min(180, max(1, soloMinutes)) * 60
+        self._remainingSeconds = State(initialValue: state?.remainingSeconds(at: Date()) ?? duration)
+        self._totalSeconds = State(initialValue: duration)
+        self._focusDurationMinutes = State(initialValue: max(1, duration / 60))
     }
 
     // MARK: - Body
@@ -118,14 +126,28 @@ struct StudyTimerView: View {
 
                 Spacer()
 
-                // Controls
-                controlsSection
-                    .padding(.bottom, 40)
+                if !followsRoom {
+                    controlsSection
+                        .disabled(actionPending)
+                        .padding(.bottom, 40)
+                }
             }
         }
+        .accessibilityIdentifier("TimerView")
         .onAppear {
-            requestNotificationPermission()
             startBreathingAnimation()
+            if followsRoom {
+                readRoomClock()
+            } else if room == nil, timerState == .idle {
+                startSession()
+            }
+        }
+        .alert(L("study.room.error.title"), isPresented: Binding(
+            get: { timerError != nil }, set: { if !$0 { timerError = nil } }
+        )) {
+            Button(L("action.confirm")) { timerError = nil }
+        } message: {
+            Text(timerError ?? "")
         }
         .onDisappear {
             stopBreathingAnimation()
@@ -152,11 +174,18 @@ struct StudyTimerView: View {
     /// 头部
     private var header: some View {
         HStack {
-            Button(action: { dismiss() }) {
+            Button(action: {
+                if followsRoom || timerState == .idle || timerState == .completed {
+                    dismiss()
+                } else {
+                    endSession(celebrate: false)
+                }
+            }) {
                 Image(systemName: "xmark.circle.fill")
                     .font(.title2)
                     .foregroundColor(.textSecondary)
             }
+            .disabled(actionPending)
 
             Spacer()
 
@@ -181,7 +210,7 @@ struct StudyTimerView: View {
             Spacer()
 
             // Settings button (hidden in focus mode)
-            if !isFocusMode {
+            if !isFocusMode, !followsRoom, timerState == .idle, !actionPending {
                 Button(action: { showTimerSettings = true }) {
                     Image(systemName: "gearshape.fill")
                         .font(.title2)
@@ -211,7 +240,7 @@ struct StudyTimerView: View {
             timerDisplay
 
             // Breathing animation
-            if roomState.sessionState == .focusing {
+            if displayState == .focusing {
                 breathingAnimationView
             }
 
@@ -305,7 +334,7 @@ struct StudyTimerView: View {
                 .blur(radius: 20)
 
             // Breathing instruction
-            if !isFocusMode {
+            if !isFocusMode, !followsRoom, timerState == .idle, !actionPending {
                 VStack {
                     Text(breathingText)
                         .font(.subheadline)
@@ -349,12 +378,14 @@ struct StudyTimerView: View {
     /// 控制按钮部分
     private var controlsSection: some View {
         HStack(spacing: 20) {
-            ControlButton(
-                icon: controlButtonIcon,
-                title: controlButtonTitle,
-                color: controlButtonColor,
-                action: { handleControlButton() }
-            )
+            if timerState != .resting {
+                ControlButton(
+                    icon: controlButtonIcon,
+                    title: controlButtonTitle,
+                    color: controlButtonColor,
+                    action: { handleControlButton() }
+                )
+            }
 
             if timerState != .idle {
                 ControlButton(
@@ -393,9 +424,18 @@ struct StudyTimerView: View {
 
     // MARK: - Computed Properties
 
+    private var displayState: StudyRoomSessionState {
+        if followsRoom { return room?.wrappedValue.sessionState ?? .idle }
+        switch timerState {
+        case .running, .focusing: return .focusing
+        case .paused, .resting: return .resting
+        default: return .idle
+        }
+    }
+
     /// 会话状态文本
     private var sessionStateText: String {
-        switch roomState.sessionState {
+        switch displayState {
         case .idle:
             return L("study.timer.ready")
         case .focusing:
@@ -407,7 +447,7 @@ struct StudyTimerView: View {
 
     /// 会话状态颜色
     private var sessionStateColor: Color {
-        switch roomState.sessionState {
+        switch displayState {
         case .idle:
             return .textTertiary
         case .focusing:
@@ -496,131 +536,127 @@ struct StudyTimerView: View {
         }
     }
 
-    /// 开始会话
+    /// A member follows the host without creating a second personal timer,
+    /// writing session history, requesting notifications or granting points.
+    private func readRoomClock() {
+        guard let state = room?.wrappedValue, let timer = state.timer,
+              let remaining = state.remainingSeconds(at: Date()) else {
+            dismiss()
+            return
+        }
+        remainingSeconds = remaining
+        totalSeconds = timer.durationSeconds
+        timerState = state.sessionState == .focusing ? .focusing : .paused
+    }
+
     private func startSession() {
-        Task {
-            let result = await studyService.startFocusSession(roomCode: roomState.roomCode)
-
-            await MainActor.run {
-                switch result {
-                case .success:
-                    timerState = .focusing
-                    scheduleNotification()
-                case .failure(let error):
-                    SecureLogger.shared.error("Error starting session: \(error.localizedDescription)")
-                }
-            }
-        }
-    }
-
-    /// 暂停会话
-    private func pauseSession() {
-        Task {
-            do {
-                try await studyService.pauseSession(roomCode: roomState.roomCode)
-                await MainActor.run {
-                    timerState = .paused
-                }
-            } catch {
-                // Handle error
-                SecureLogger.shared.error("Error pausing session: \(error)")
-            }
-        }
-    }
-
-    /// 恢复会话
-    private func resumeSession() {
-        Task {
-            do {
-                try await studyService.resumeSession(roomCode: roomState.roomCode)
-                await MainActor.run {
-                    timerState = roomState.sessionState == .focusing ? .focusing : .resting
-                }
-            } catch {
-                // Handle error
-                SecureLogger.shared.error("Error resuming session: \(error)")
-            }
-        }
-    }
-
-    /// 结束会话
-    private func endSession() {
-        Task {
-            let studiedMinutes = (totalSeconds - remainingSeconds) / 60
-            actualStudyDuration = max(1, studiedMinutes)
-            earnedPoints = actualStudyDuration * 2
-
-            let result = await studyService.endSession(roomCode: roomState.roomCode)
-
-            switch result {
+        guard !followsRoom, !actionPending else { return }
+        actionPending = true
+        Task { @MainActor in
+            defer { actionPending = false }
+            switch await studyService.startFocusSession(roomCode: roomCode) {
             case .success:
-                await awardStudyPoints()
-                await MainActor.run {
-                    timerState = .completed
-                    showCelebration = true
-                }
+                timerState = .focusing
+                deadline = Date().addingTimeInterval(TimeInterval(remainingSeconds))
+                requestNotificationPermission()
             case .failure(let error):
-                SecureLogger.shared.error("Error ending session: \(error.localizedDescription)")
-                await MainActor.run {
+                timerError = error.localizedDescription
+            }
+        }
+    }
+
+    private func pauseSession() {
+        guard !actionPending else { return }
+        actionPending = true
+        Task { @MainActor in
+            defer { actionPending = false }
+            do {
+                try await studyService.pauseSession(roomCode: roomCode)
+                timerState = .paused
+                deadline = nil
+                cancelNotification()
+            } catch {
+                timerError = error.localizedDescription
+            }
+        }
+    }
+
+    private func resumeSession() {
+        guard !actionPending else { return }
+        actionPending = true
+        Task { @MainActor in
+            defer { actionPending = false }
+            do {
+                try await studyService.resumeSession(roomCode: roomCode)
+                timerState = .focusing
+                deadline = Date().addingTimeInterval(TimeInterval(remainingSeconds))
+                scheduleNotification()
+            } catch {
+                timerError = error.localizedDescription
+            }
+        }
+    }
+
+    private func endSession(celebrate: Bool = true) {
+        guard !followsRoom, !actionPending, timerState != .completed else { return }
+        actionPending = true
+        Task { @MainActor in
+            defer { actionPending = false }
+            switch await studyService.endSession(roomCode: roomCode) {
+            case .success(let session):
+                cancelNotification()
+                deadline = nil
+                timerState = .completed
+                guard celebrate else { dismiss(); return }
+                actualStudyDuration = min(totalSeconds / 60, max(0, session.duration))
+                earnedPoints = actualStudyDuration * 2
+                if earnedPoints > 0 { await awardStudyPoints() }
+                showCelebration = true
+            case .failure(let error):
+                timerError = error.localizedDescription
+                if !studyService.isActiveSession {
+                    cancelNotification()
                     timerState = .idle
                     remainingSeconds = totalSeconds
-                    dismiss()
                 }
             }
         }
     }
 
-    /// 重新开始会话
     private func restartSession() {
         remainingSeconds = totalSeconds
         startSession()
     }
 
     private func applyTimerSettings() {
-        let newDuration = max(1, focusDurationMinutes) * 60
-        totalSeconds = newDuration
+        guard timerState == .idle || timerState == .completed else { return }
+        totalSeconds = min(180, max(1, focusDurationMinutes)) * 60
+        remainingSeconds = totalSeconds
+    }
 
-        if timerState == .idle || timerState == .completed {
-            remainingSeconds = newDuration
+    private func updateTimer() {
+        if followsRoom { readRoomClock(); return }
+        guard !actionPending, let deadline, timerState == .focusing || timerState == .resting else { return }
+        remainingSeconds = max(0, Int(deadline.timeIntervalSinceNow.rounded(.up)))
+        guard remainingSeconds == 0 else { return }
+        if timerState == .resting {
+            endSession()
             return
         }
-
-        remainingSeconds = min(remainingSeconds, newDuration)
-    }
-
-    /// 更新计时器
-    private func updateTimer() {
-        if timerState == .focusing || timerState == .resting {
-            if remainingSeconds > 0 {
-                remainingSeconds -= 1
-            } else {
-                // Timer completed
-                timerCompleted()
+        // Pause the personal record during the existing five-minute break.
+        actionPending = true
+        Task { @MainActor in
+            defer { actionPending = false }
+            do {
+                try await studyService.pauseSession(roomCode: roomCode)
+                timerState = .resting
+                remainingSeconds = 300
+                self.deadline = Date().addingTimeInterval(300)
+                scheduleNotification()
+            } catch {
+                self.deadline = nil
+                timerError = error.localizedDescription
             }
-        }
-    }
-
-    /// 计时器完成
-    private func timerCompleted() {
-        if timerState == .focusing {
-            // Switch to rest
-            timerState = .resting
-            remainingSeconds = 300 // 5 minute break
-            scheduleNotification()
-        } else {
-            // Session fully completed - calculate points and show celebration
-            let studiedMinutes = (totalSeconds - remainingSeconds) / 60
-            actualStudyDuration = max(1, studiedMinutes) // At least 1 minute
-            earnedPoints = actualStudyDuration * 2 // 2 points per minute
-
-            // Award points asynchronously
-            Task {
-                await awardStudyPoints()
-            }
-
-            // Show celebration modal instead of immediately dismissing
-            timerState = .completed
-            showCelebration = true
         }
     }
 
@@ -653,13 +689,20 @@ struct StudyTimerView: View {
     /// 请求通知权限
     private func requestNotificationPermission() {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
-            notificationPermissionGranted = granted
+            Task { @MainActor in
+                notificationPermissionGranted = granted
+                if timerState == .focusing { scheduleNotification() }
+            }
         }
+    }
+
+    private func cancelNotification() {
+        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [notificationId])
     }
 
     /// 安排通知
     private func scheduleNotification() {
-        guard notificationPermissionGranted else { return }
+        guard notificationPermissionGranted, remainingSeconds > 0 else { return }
 
         let content = UNMutableNotificationContent()
         content.title = timerState == .focusing ? L("study.notification.focus.complete") : L("study.notification.break.over")
@@ -667,7 +710,7 @@ struct StudyTimerView: View {
         content.sound = .default
 
         let trigger = UNTimeIntervalNotificationTrigger(timeInterval: Double(remainingSeconds), repeats: false)
-        let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: trigger)
+        let request = UNNotificationRequest(identifier: notificationId, content: content, trigger: trigger)
 
         UNUserNotificationCenter.current().add(request)
     }

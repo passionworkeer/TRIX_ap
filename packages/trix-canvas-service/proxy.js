@@ -17,7 +17,7 @@ const AI_API_BASE = process.env.AI_API_BASE || 'https://api.apiyi.com';
 const AI_API_KEY = process.env.AI_API_KEY || '';
 const AI_GENERATE_PATH = process.env.AI_GENERATE_PATH || '/anthropic/v1/messages';
 const AI_IMAGE_MODEL = process.env.AI_IMAGE_MODEL || 'gemini-3.1-flash-image-preview';
-const AI_IMAGE_PATH = `/v1beta/models/${AI_IMAGE_MODEL}:generateContent`;
+const AI_IMAGE_PATH = process.env.AI_IMAGE_PATH || `/v1beta/models/${AI_IMAGE_MODEL}:generateContent`;
 // VEO 3.1: /v1/videos (async) — model variants: veo-3.1, veo-3.1-fast, veo-3.1-landscape, veo-3.1-fl, etc.
 const AI_VIDEO_PATH = process.env.AI_VIDEO_PATH || '/v1/videos';
 // Default: fast model for speed. Use AI_VIDEO_MODEL to override.
@@ -25,7 +25,8 @@ const AI_VIDEO_MODEL = process.env.AI_VIDEO_MODEL || 'veo-3.1-fast';
 // Frame-to-video (首尾帧) requires -fl variant and multipart/form-data
 const AI_VIDEO_I2V_MODEL = process.env.AI_VIDEO_I2V_MODEL || 'veo-3.1-fast-fl';
 // Polling: /v1/videos/{video_id} — video_id is the id returned from creation
-const AI_VIDEO_TASK_PATH_TEMPLATE = '/v1/videos/{taskId}';
+const AI_VIDEO_TASK_PATH_TEMPLATE = process.env.AI_VIDEO_TASK_PATH_TEMPLATE || '/v1/videos/{taskId}';
+const AI_IMAGE_TASK_PATH_TEMPLATE = process.env.AI_IMAGE_TASK_PATH_TEMPLATE || '';
 const MAX_BODY_BYTES = Number(process.env.PROXY_MAX_BODY_BYTES || 256 * 1024);
 const REQUEST_TIMEOUT_MS = Number(process.env.PROXY_REQUEST_TIMEOUT_MS || 120000);
 const TASK_TTL_MS = Number(process.env.PROXY_TASK_TTL_MS || 60 * 60 * 1000);
@@ -541,7 +542,8 @@ function buildTaskPath(template, taskId) {
   if (!template || !taskId) {
     return '';
   }
-  return template.replace(':taskId', taskId).replace('{taskId}', taskId);
+  const encoded = encodeURIComponent(String(taskId));
+  return template.replace(':taskId', encoded).replace('{taskId}', encoded);
 }
 
 function extractTaskId(body) {
@@ -563,6 +565,7 @@ function extractUrls(body) {
     body?.url,
     body?.urls,
     body?.result_url,
+    body?.image_url,
     body?.video_url,
     body?.data?.url,
     body?.data?.urls,
@@ -846,6 +849,20 @@ async function pollSessionEntry(sessionId, session) {
 
 // ── AI call wrapper ────────────────────────────────────────────────────────
 
+// Custom providers can return a URL immediately or an ID to poll. Never
+// leave a task pending if no polling template was configured.
+function resolveProviderTask(body, template) {
+  if (normalizeStatus(body?.status) === 'failed') {
+    return { ok: false, error: extractErrorMessage(body, 'AI task failed') };
+  }
+  const urls = extractUrls(body);
+  if (urls.length > 0) return { ok: true, status: 'completed', urls };
+  const upstreamTaskId = extractTaskId(body);
+  const upstreamPollPath = buildTaskPath(template, upstreamTaskId);
+  if (!upstreamPollPath) return null;
+  return { ok: true, status: 'processing', upstreamTaskId, upstreamPollPath, urls: [] };
+}
+
 async function callAi(canvasPayload) {
   const prompt = canvasPayload.message || canvasPayload.prompt || '';
   const mediaType = canvasPayload.media_type || canvasPayload.mediaType || 'image';
@@ -905,26 +922,24 @@ async function callAi(canvasPayload) {
       return { ok: false, error };
     }
     const body = result.body;
-    let b64 = null;
-    try {
-      const candParts = body?.candidates?.[0]?.content?.parts || [];
-      for (const part of candParts) {
-        if (part?.inlineData?.data) {
-          b64 = part.inlineData.data;
-          break;
-        }
-      }
-    } catch (_) {}
-    if (b64) {
-      const mimeType = body?.candidates?.[0]?.content?.parts?.[0]?.inlineData?.mimeType || 'image/png';
+    const partsOut = body?.candidates?.[0]?.content?.parts;
+    const image = Array.isArray(partsOut) ? partsOut.find(part => part?.inlineData?.data)?.inlineData : null;
+    if (image) {
+      const mimeType = image.mimeType || 'image/png';
       updateMediaCapabilityFromSuccess(mediaType, { usesFirstFrameImage: false });
-      return { ok: true, status: 'completed', urls: [`data:${mimeType};base64,${b64}`] };
+      return { ok: true, status: 'completed', urls: [`data:${mimeType};base64,${image.data}`] };
     }
     const finishReason = body?.candidates?.[0]?.finishReason;
     if (finishReason && finishReason !== 'STOP') {
       const error = `Image generation blocked: ${finishReason}`;
       updateMediaCapabilityFromFailure(mediaType, error, { usesFirstFrameImage: false });
       return { ok: false, error };
+    }
+    const task = resolveProviderTask(body, AI_IMAGE_TASK_PATH_TEMPLATE);
+    if (task) {
+      if (!task.ok) updateMediaCapabilityFromFailure(mediaType, task.error, { usesFirstFrameImage: false });
+      else if (task.status === 'completed') updateMediaCapabilityFromSuccess(mediaType, { usesFirstFrameImage: false });
+      return task;
     }
     updateMediaCapabilityFromFailure(mediaType, 'No image in response', { usesFirstFrameImage: false });
     return { ok: false, error: 'No image in APIyi response' };
@@ -969,32 +984,11 @@ async function callAi(canvasPayload) {
       return { ok: false, error };
     }
 
-    const body = result.body;
-    // VEO 3.1 异步返回: { id: "video_xxx", status: "queued" }
-    if (body?.status === 'completed') {
-      const videoUrl = body?.url || body?.video_url;
-      if (videoUrl) {
-        updateMediaCapabilityFromSuccess(mediaType, videoCapabilityContext);
-        return { ok: true, status: 'completed', urls: [videoUrl] };
-      }
-    }
-    // Async — extract video_id for polling
-    const videoId = body?.id || '';
-    if (videoId) {
-      const pollPath = buildTaskPath(AI_VIDEO_TASK_PATH_TEMPLATE, videoId);
-      return {
-        ok: true,
-        status: 'processing',
-        upstreamTaskId: videoId,
-        upstreamPollPath: pollPath,
-        urls: [],
-      };
-    }
-    // Fallback: check for direct URL in response
-    const urls = extractUrls(body);
-    if (urls.length > 0) {
-      updateMediaCapabilityFromSuccess(mediaType, videoCapabilityContext);
-      return { ok: true, status: 'completed', urls };
+    const task = resolveProviderTask(result.body, AI_VIDEO_TASK_PATH_TEMPLATE);
+    if (task) {
+      if (!task.ok) updateMediaCapabilityFromFailure(mediaType, task.error, videoCapabilityContext);
+      else if (task.status === 'completed') updateMediaCapabilityFromSuccess(mediaType, videoCapabilityContext);
+      return task;
     }
     updateMediaCapabilityFromFailure(
       mediaType,

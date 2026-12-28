@@ -10,12 +10,14 @@ import {
   RetryPendingMessagesUseCase,
   GetMessageQueueStatusUseCase,
   ClearMessageQueueUseCase,
+  type PendingMessage,
   type QueueMessageInput,
   type MessageQueueStatus,
 } from '../domain/messageQueue';
 import { localStorageMessageQueue } from '../infrastructure/messageQueue/localStorageRepository';
 import { createSupabaseMessageSendFn, createNativeChannelSendFn } from '../infrastructure/messageQueue/chatAdapter';
-import type { TrixNativeChannelClient } from './TrixNativeChannelClient';
+import trixNativeChannelClient, { type TrixNativeChannelClient } from './TrixNativeChannelClient';
+import { getCurrentUserId } from './chatService';
 import { logger } from '../utils/logger';
 
 /** Chat type for routing messages */
@@ -28,9 +30,29 @@ interface MessageQueueServiceConfig {
   maxConcurrentRetries?: number;
 }
 
+type NativeClient = Pick<TrixNativeChannelClient, 'getSession' | 'isConnected' | 'sendMessage'>;
+type RetrySummary = { retried: number; succeeded: number; failed: number };
+
+function nativeTarget(client: NativeClient, conversationId: string) {
+  const session = client.getSession();
+  if (!session?.appUserId || session.conversationId !== conversationId) return null;
+  // Only routing information belongs in the queue. Session credentials and
+  // URL query parameters stay with the native channel client.
+  const url = new URL(session.serverUrl);
+  return {
+    kind: 'native' as const,
+    userId: session.appUserId,
+    accountId: session.accountId,
+    clientId: session.clientId,
+    server: url.origin + url.pathname,
+  };
+}
+
 class MessageQueueServiceImpl {
   private supabaseQueueUseCase: QueueMessageUseCase;
-  private supabaseRetryUseCase: RetryPendingMessagesUseCase;
+  private retryUseCase: RetryPendingMessagesUseCase;
+  private retryInProgress: Promise<RetrySummary> | null = null;
+  private nativeClient: NativeClient = trixNativeChannelClient;
   private supabaseStatusUseCase: GetMessageQueueStatusUseCase;
   private supabaseClearUseCase: ClearMessageQueueUseCase;
 
@@ -45,10 +67,10 @@ class MessageQueueServiceImpl {
       localStorageMessageQueue,
       sendFn,
     );
-    this.supabaseRetryUseCase = new RetryPendingMessagesUseCase(
-      localStorageMessageQueue,
-      sendFn,
-    );
+    this.retryUseCase = new RetryPendingMessagesUseCase(localStorageMessageQueue, (message) => {
+      if (message.target?.kind === 'supabase') return sendFn(message);
+      return this.sendNative(message);
+    });
     this.supabaseStatusUseCase = new GetMessageQueueStatusUseCase(
       localStorageMessageQueue,
     );
@@ -59,13 +81,19 @@ class MessageQueueServiceImpl {
     this.setupOnlineListener();
   }
 
+  private retryInBackground(): void {
+    void this.retryPending().catch(() => {
+      logger.chat.warn('MessageQueue: unable to persist background retry');
+    });
+  }
+
   private setupOnlineListener(): void {
     if (typeof window === 'undefined') return;
 
     window.addEventListener('online', () => {
       logger.chat.info('MessageQueue: Back online, retrying pending messages');
       this.isOnline = true;
-      void this.retryPending();
+      this.retryInBackground();
     });
 
     window.addEventListener('offline', () => {
@@ -85,12 +113,12 @@ class MessageQueueServiceImpl {
 
     this.retryTimer = setInterval(() => {
       if (this.isOnline) {
-        void this.retryPending();
+        this.retryInBackground();
       }
     }, interval);
 
     // Also retry immediately when starting
-    void this.retryPending();
+    this.retryInBackground();
   }
 
   /**
@@ -115,7 +143,10 @@ class MessageQueueServiceImpl {
       logger.chat.info('MessageQueue: Offline, queuing message', { id: input.id });
     }
 
-    const result = await this.supabaseQueueUseCase.execute(input);
+    const userId = await getCurrentUserId();
+    const result = await this.supabaseQueueUseCase.execute({
+      ...input, target: { kind: 'supabase', userId },
+    }, this.isOnline);
 
     // Notify listeners
     void this.notifyStatusChange();
@@ -134,54 +165,65 @@ class MessageQueueServiceImpl {
    */
   async queueNativeChannelMessage(
     input: QueueMessageInput,
-    channelClient: TrixNativeChannelClient,
+    channelClient: NativeClient,
   ): Promise<{ sentImmediately: boolean; messageId: string }> {
-    const sendFn = createNativeChannelSendFn(channelClient);
-    const queueUseCase = new QueueMessageUseCase(localStorageMessageQueue, sendFn);
-
-    if (!this.isOnline || !channelClient.isConnected()) {
-      logger.chat.info('MessageQueue: Offline or not connected, queuing message', { id: input.id });
-    }
-
-    const result = await queueUseCase.execute(input);
+    const target = nativeTarget(channelClient, input.conversationId);
+    if (!target) throw new Error('当前配对与消息会话不匹配');
+    this.nativeClient = channelClient;
+    const queue = new QueueMessageUseCase(localStorageMessageQueue, (message) => this.sendNative(message));
+    const result = await queue.execute({ ...input, target }, this.isOnline && channelClient.isConnected());
     void this.notifyStatusChange();
-
-    return {
-      sentImmediately: result.sentImmediately,
-      messageId: result.message.id,
-    };
+    return { sentImmediately: result.sentImmediately, messageId: result.message.id };
   }
 
-  /**
-   * Retry all pending messages.
-   * Called automatically by the auto-retry timer.
-   */
-  async retryPending(): Promise<{ retried: number; succeeded: number; failed: number }> {
-    if (!this.isOnline) {
-      return { retried: 0, succeeded: 0, failed: 0 };
-    }
+  private matchesNative(message: PendingMessage): boolean {
+    const target = message.target;
+    if (target?.kind !== 'native' || !this.nativeClient.isConnected()) return false;
+    const session = nativeTarget(this.nativeClient, message.conversationId);
+    return session !== null && target.userId === session.userId && target.accountId === session.accountId &&
+      target.clientId === session.clientId && target.server === session.server;
+  }
 
-    const result = await this.supabaseRetryUseCase.execute();
-    logger.chat.info('MessageQueue: Retry completed', result);
+  private sendNative(message: PendingMessage): Promise<string> {
+    if (!this.matchesNative(message)) throw new Error('当前配对与消息会话不匹配');
+    return createNativeChannelSendFn(this.nativeClient)(message);
+  }
 
-    // Notify listeners
-    void this.notifyStatusChange();
-
-    return result;
+  /** Network recovery and the interval can fire together. Share one retry pass. */
+  retryPending(): Promise<RetrySummary> {
+    if (!this.isOnline) return Promise.resolve({ retried: 0, succeeded: 0, failed: 0 });
+    if (this.retryInProgress) return this.retryInProgress;
+    this.retryInProgress = this.retryUseCase.execute(async message => {
+      // Historical records have no trustworthy destination. Keep them for
+      // manual review rather than forwarding companion text to friend chat.
+      if (!message.target || !this.isOnline) return false;
+      if (message.target.kind === 'native') return this.matchesNative(message);
+      if (message.target.kind !== 'supabase') return false;
+      return (await getCurrentUserId().catch(() => null)) === message.target.userId;
+    }).then(result => {
+      void this.notifyStatusChange();
+      return result;
+    }).finally(() => {
+      this.retryInProgress = null;
+    });
+    return this.retryInProgress;
   }
 
   /**
    * Get the current queue status.
    */
   async getStatus(): Promise<MessageQueueStatus> {
-    return this.supabaseStatusUseCase.execute();
+    const owner = await getCurrentUserId().catch(() => null);
+    return this.supabaseStatusUseCase.execute(message => Boolean(owner) && message.target?.userId === owner);
   }
 
   /**
-   * Clear all queued messages (e.g., on logout).
+   * Clear this account’s unsent messages before logout. Leave unowned historical rows untouched.
    */
   async clearQueue(): Promise<void> {
-    await this.supabaseClearUseCase.execute();
+    const owner = await getCurrentUserId().catch(() => null);
+    if (!owner) return;
+    await this.supabaseClearUseCase.execute(message => message.target?.userId === owner);
     void this.notifyStatusChange();
   }
 
@@ -198,11 +240,13 @@ class MessageQueueServiceImpl {
    */
   async hasPendingMessages(): Promise<boolean> {
     const status = await this.getStatus();
-    return status.pendingCount > 0 || status.sendingCount > 0;
+    return status.pendingCount > 0 || status.sendingCount > 0 || status.unconfirmed.length > 0;
   }
 
   private async notifyStatusChange(): Promise<void> {
-    const status = await this.getStatus();
+    if (!this.listeners.size) return;
+    const status = await this.getStatus().catch(() => null);
+    if (!status) return;
     for (const listener of this.listeners) {
       try {
         listener(status);

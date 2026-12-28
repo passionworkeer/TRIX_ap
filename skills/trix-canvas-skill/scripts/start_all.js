@@ -38,7 +38,10 @@ function ensureRuntimeDirs(env) {
 }
 
 function ensureNodeRuntime() {
-  if (existsSync(join(serviceDir, 'node_modules', 'express'))) {
+  const check = () => spawnSync(process.execPath, [join(__dirname, 'check_node_runtime.cjs'), serviceDir], {
+    cwd: serviceDir, encoding: 'utf8',
+  });
+  if (check().status === 0) {
     return;
   }
   const result = spawnSync('npm', ['install', '--no-fund', '--no-audit'], {
@@ -46,7 +49,13 @@ function ensureNodeRuntime() {
     stdio: 'inherit',
   });
   if (result.status !== 0) {
+    if (result.error) console.error(result.error.message);
     process.exit(result.status ?? 1);
+  }
+  const verified = check();
+  if (verified.status !== 0) {
+    console.error(verified.stderr || verified.error?.message);
+    process.exit(verified.status ?? 1);
   }
 }
 

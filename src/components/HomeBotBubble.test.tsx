@@ -2,7 +2,7 @@
  * Component tests for HomeBotBubble.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import React from 'react';
 
 vi.mock('react-i18next', () => ({
@@ -29,8 +29,13 @@ vi.mock('react-i18next', () => ({
   }),
 }));
 
+const flow = vi.hoisted(() => ({ owner: 'viewer', scope: 'pair', unlock: vi.fn(), send: vi.fn() }));
+vi.mock('../features/chat/utils/nativeDraftKey', () => ({
+  nativeDraftKey: (owner: string) => owner + ':' + flow.scope,
+}));
 vi.mock('../contexts/AuthContext', () => ({
   useAuth: () => ({
+    user: { id: flow.owner },
     profile: {
       id: 'user-123',
       username: 'TestUser',
@@ -45,7 +50,8 @@ vi.mock('../contexts/ClawbotChannelContext', () => ({
     idleEnteredAt: Date.now(),
     hasSessionConversationStarted: false,
     messages: [],
-    sendMessage: vi.fn(),
+    isPaired: true,
+    sendMessage: flow.send,
   }),
 }));
 
@@ -74,7 +80,7 @@ vi.mock('../hooks/useSpeechToText', () => ({
 }));
 
 vi.mock('../services/voicePlaybackService', () => ({
-  audioContextUnlock: vi.fn().mockResolvedValue(undefined),
+  audioContextUnlock: flow.unlock,
 }));
 
 vi.mock('../utils/logger', () => ({
@@ -95,6 +101,9 @@ vi.mock('lucide-react', () => ({
 describe('HomeBotBubble', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    flow.owner = 'viewer';
+    flow.scope = 'pair';
+    flow.unlock.mockResolvedValue(undefined);
   });
 
   it('should export the component', async () => {
@@ -116,6 +125,44 @@ describe('HomeBotBubble', () => {
     const { container } = render(React.createElement(HomeBotBubble));
 
     expect(container.querySelector('button')).not.toBeNull();
+  });
+
+  it.each(['account', 'channel'])('does not send across a changed %s during audio preparation', async change => {
+    const HomeBotBubble = (await import('../components/HomeBotBubble')).default;
+    let resume!: () => void;
+    const view = render(<HomeBotBubble />);
+    fireEvent.click(screen.getByRole('button', { name: 'Open TRIX bot' }));
+    const input = await screen.findByRole('textbox');
+    flow.unlock.mockClear();
+    flow.unlock.mockImplementationOnce(() => new Promise<void>(resolve => { resume = resolve; }));
+    fireEvent.change(input, { target: { value: 'old' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(flow.unlock).toHaveBeenCalledTimes(1);
+    if (change === 'account') {
+      flow.owner = 'another';
+      view.rerender(<HomeBotBubble />);
+      fireEvent.click(screen.getByRole('button', { name: 'Open TRIX bot' }));
+      expect(await screen.findByRole('textbox')).toHaveValue('');
+    } else {
+      flow.scope = 'next';
+    }
+    await act(async () => resume());
+    expect(flow.send).not.toHaveBeenCalled();
+  });
+
+  it('preserves a new draft typed before the previous message was confirmed', async () => {
+    const HomeBotBubble = (await import('../components/HomeBotBubble')).default;
+    let complete!: () => void;
+    flow.send.mockImplementationOnce(() => new Promise<void>(resolve => { complete = resolve; }));
+    render(<HomeBotBubble />);
+    fireEvent.click(screen.getByRole('button', { name: 'Open TRIX bot' }));
+    const input = await screen.findByRole('textbox');
+    fireEvent.change(input, { target: { value: 'first' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() => expect(flow.send).toHaveBeenCalledWith('first', 'text'));
+    fireEvent.change(input, { target: { value: 'new' } });
+    await act(async () => complete());
+    expect(screen.getByRole('textbox')).toHaveValue('new');
   });
 
   it('should stop propagation for clicks inside the expanded bubble', async () => {

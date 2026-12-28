@@ -2,7 +2,7 @@
  * Storage Service - 统一的本地存储服务
  *
  * 功能：
- * - 异步读写，避免阻塞主线程
+ * - 保留异步接口，按调用顺序访问同步 localStorage
  * - 内存缓存层，提升性能
  * - 自动序列化/反序列化
  * - 类型安全
@@ -19,8 +19,7 @@ interface StorageOptions {
 }
 
 class StorageService {
-  private cache = new Map<StorageKey, any>();
-  private pendingGets = new Map<StorageKey, Promise<unknown>>();
+  private readonly cache = new Map<StorageKey, unknown>();
 
   /**
    * 获取存储的值
@@ -33,55 +32,33 @@ class StorageService {
       return this.cache.get(key) as T;
     }
 
-    // 防止重复请求
-    if (this.pendingGets.has(key)) {
-      return this.pendingGets.get(key) as T | null;
-    }
-
-    // 异步读取
-    const promise = this.readValue<T>(key, useCache);
-    this.pendingGets.set(key, promise);
-
+    // Read and update the cache in one turn. A deferred parse could resurrect
+    // an earlier value after a later set(), remove() or clear().
     try {
-      const value = await promise;
+      const serialized = localStorage.getItem(key);
+      if (serialized === null) return null;
+      const value = JSON.parse(serialized) as T;
+      if (useCache) this.cache.set(key, value);
       return value;
-    } finally {
-      this.pendingGets.delete(key);
+    } catch {
+      // A failed read may be temporary. Never erase the stored value here.
+      logger.database.error(`[StorageService] 读取失败: ${key}`);
+      return null;
     }
   }
 
-  /**
-   * 设置值
-   */
+  /** Report success only after the requested write has completed. */
   async set(key: StorageKey, value: unknown, options: StorageOptions = {}): Promise<void> {
     const { useCache = true, persistent = true } = options;
-
-    // 写入缓存
-    if (useCache) {
-      this.cache.set(key, value);
-    }
-
-    // 持久化到 localStorage
     if (persistent) {
-      try {
-        const serialized = JSON.stringify(value);
-        localStorage.setItem(key, serialized);
-      } catch (error) {
-        logger.database.error(`[StorageService] 存储失败: ${key}`, error);
-
-        // 配额超限时的处理
-        if (error instanceof DOMException && error.name === 'QuotaExceededError') {
-          logger.database.warn('[StorageService] localStorage 配额超限，尝试清理');
-          this.cleanup();
-          // 重试一次
-          try {
-            localStorage.setItem(key, JSON.stringify(value));
-          } catch (retryError) {
-            logger.database.error('[StorageService] 重试存储失败', retryError);
-          }
-        }
-      }
+      const serialized = JSON.stringify(value);
+      if (serialized === undefined) throw new TypeError('无法序列化的存储值');
+      // A full origin may also hold drafts, account data or other applications'
+      // records. Propagate the error to the caller instead of deleting arbitrary rows.
+      localStorage.setItem(key, serialized);
     }
+    if (useCache) this.cache.set(key, value);
+    else if (persistent) this.cache.delete(key);
   }
 
   /**
@@ -203,62 +180,6 @@ class StorageService {
     }
 
     return totalSize;
-  }
-
-  /**
-   * 清理旧数据（LRU 策略）
-   */
-  private cleanup(): void {
-    // 简单的清理策略：删除最旧的 10% 数据
-    const keys: string[] = [];
-    for (let i = 0; i < localStorage.length; i++) {
-      const key = localStorage.key(i);
-      if (key !== null) {
-        keys.push(key);
-      }
-    }
-    const toRemove = Math.max(1, Math.floor(keys.length * 0.1));
-
-    for (let i = 0; i < toRemove; i++) {
-      const key = keys[i];
-      if (key && !key.startsWith('clawbot_')) {
-        // 保留重要数据
-        localStorage.removeItem(key);
-      }
-    }
-  }
-
-  /**
-   * 读取值（内部方法）
-   */
-  private async readValue<T>(key: StorageKey, useCache: boolean): Promise<T | null> {
-    try {
-      const serialized = localStorage.getItem(key);
-
-      if (serialized === null) {
-        return null;
-      }
-
-      // 异步解析 JSON（避免阻塞）
-      await new Promise(resolve => setTimeout(resolve, 0));
-
-      const value = JSON.parse(serialized);
-
-      // 写入缓存
-      if (useCache) {
-        this.cache.set(key, value);
-      }
-
-      return value as T;
-    } catch (error) {
-      logger.database.error(`[StorageService] 读取失败: ${key}`, error);
-
-      // 数据损坏，删除
-      localStorage.removeItem(key);
-      this.cache.delete(key);
-
-      return null;
-    }
   }
 
   /**

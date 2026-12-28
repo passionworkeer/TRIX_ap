@@ -116,6 +116,35 @@ describe('useClawbotMessages', () => {
   });
 
   describe('addMessages', () => {
+    it('keeps only one copy within a batch and merges server acknowledgements', () => {
+      const { result } = renderHook(() => useClawbotMessages());
+      const local: ClawbotChannelMessage = { id: 'local', sender: 'user', content: 'Hello', timestamp: 5 };
+      const acknowledged = {
+        ...local, id: 'server', metadata: { clientMessageId: 'local', serverMessageId: 'server' },
+      };
+      act(() => {
+        result.current.addMessages([local, local]);
+        result.current.addMessages([acknowledged, acknowledged]);
+      });
+      expect(result.current.messages).toEqual([{ ...acknowledged, id: 'local' }]);
+    });
+
+    it.each(['clear', 'switch'])('ignores history after %s', async (action) => {
+      let resolve!: (batch: ClawbotChannelMessage[]) => void;
+      const loadHistory = () => new Promise<ClawbotChannelMessage[]>((done) => { resolve = done; });
+      const { result, rerender } = renderHook(
+        (userId: string) => useClawbotMessages({ userId, loadHistory }), { initialProps: 'first' },
+      );
+      const request = result.current.loadHistoryMessages();
+      if (action === 'switch') rerender('second');
+      else act(() => result.current.clearMessages());
+      await act(async () => {
+        resolve([{ id: 'old', sender: 'bot', content: 'Old', timestamp: 1 }]);
+        await request;
+      });
+      expect(result.current.messages).toEqual([]);
+    });
+
     it('should add multiple messages', () => {
       const { result } = renderHook(() => useClawbotMessages());
 

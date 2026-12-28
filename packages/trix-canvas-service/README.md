@@ -2,6 +2,20 @@
 
 TRIX Canvas Service 提供画布界面、项目/节点管理和会话 API。它本身不绑定任何固定 AI 厂商，使用者可以将环境变量指向任意自选的图片/视频生成服务，然后通过 Canvas Skill 或手动脚本向其提交 prompt。
 
+## 旧数据升级
+
+第一次使用可直接看下方的快速启动。已有项目请先停止旧进程，把完整运行目录备份到安装目录之外，再从备份复制一份离线工作副本。独立服务的数据通常在服务目录下的 `data/`，技能默认在 `runtime/data/`，自定义位置以 `CANVAS_DATA_DIR` 为准。旧版本可能把数据库放在启动命令所在目录的 `data/canvas.sqlite`，媒体却在另一处。请先核对两边，确保工作副本含完整媒体与任务目录。
+
+**已有 SQLite** 的副本无需导入。对仍用 JSON 的工作副本，在新版服务目录内安装依赖后运行以下命令。示例路径需要换成该工作副本中含 `projects/` 的目录。
+
+```bash
+node migrate.js --backup-dir /offline/canvas-work/data
+```
+
+导入只读取明确指定的副本，不启动服务。项目、节点、连线、文件与会话全部校验通过后才创建 `canvas.sqlite`。原 JSON、`blobs/` 和 `export-jobs/` 继续保留。已有数据库或 SQLite 日志、缺失或跨项目引用、重复媒体、文件大小不符、无效 JSON 等情况会中止。旧版删除节点时可能留下无效的项目成员列表，请对照原始备份核实。目标文件系统需要支持硬链接。失败后请重新准备副本，保留原件。
+
+先离线核对项目、媒体及会话。确认后显式设置 `CANVAS_DATA_DIR` 指向同一完整目录。数据库和媒体使用相同的根目录，单独复制数据库无法恢复本地文件。首次启动会处理未完成的导出，可能继续查询历史生成任务。离线核对不需要启动服务。设置 `CANVAS_SESSION_BACKGROUND_REFRESH=false` 可以关闭普通后台轮询，交互请求仍可触发查询。需要回退时停止新版并使用原版与完整备份。
+
 ## 快速启动
 
 ```bash
@@ -41,12 +55,14 @@ npm start
 ```
 packages/trix-canvas-service/
 ├── server.js             # 主 API 服务（项目/节点/会话 + 静态页面）
+├── db.js                 # SQLite 数据表和索引
+├── migrate.js            # 将旧 JSON 副本导入空库
 ├── relay.js              # 可选的通用边车：将 Canvas /generate 转换至任意厂商
 ├── proxy.js              # AI Proxy：/generate + /tasks/:id
 ├── start-all.js          # 一键启动 proxy + canvas
 ├── public/
 │   └── canvas.html      # 画布 SPA
-├── data/                # 运行时目录，存放 JSON 数据
+├── data/                # 运行时目录，含 SQLite、媒体和导出任务
 ├── exports/             # 导出文件（字幕/视频）
 ├── .env.example         # 环境变量模板
 └── trix-canvas.service   # systemd 单元（参考）
@@ -118,7 +134,7 @@ packages/trix-canvas-service/
 | `CANVAS_PORT` | `8789` | HTTP 服务监听端口（canvas UI + API） |
 | `CANVAS_HOST` | `127.0.0.1` | HTTP 服务监听地址 |
 | `CANVAS_BASE_URL` | `http://127.0.0.1:8789` | Canvas UI 的公共地址 |
-| `CANVAS_DATA_DIR` | `./data` | JSON 数据目录 |
+| `CANVAS_DATA_DIR` | `./data` | SQLite、媒体和任务的共同目录，推荐使用绝对路径 |
 | `CANVAS_EXPORT_DIR` | `./exports` | 导出字幕/视频目录 |
 | `CANVAS_JSON_LIMIT` | `50mb` | API JSON 请求体大小上限 |
 | `CANVAS_AI_REQUEST_TIMEOUT_MS` | `60000` | Canvas -> upstream AI 请求超时 |

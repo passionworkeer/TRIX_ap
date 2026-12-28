@@ -2,6 +2,35 @@
  * Unit tests for desktop/main/gateway.ts — Gateway lifecycle management
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
+import { spawn, exec } from 'child_process';
+import { EventEmitter } from 'node:events';
+
+const health = vi.hoisted(() => ({ responses: [] as number[], drained: vi.fn() }));
+
+vi.mock('http', () => ({
+  default: {
+    get: vi.fn((_url: string, callback: (response: object) => void) => {
+      const request = Object.assign(new EventEmitter(), { setTimeout: vi.fn(), destroy: vi.fn() });
+      const statusCode = health.responses.shift();
+      queueMicrotask(() => {
+        if (statusCode) callback({ statusCode, resume: health.drained });
+        else request.emit('error', new Error('fixture offline'));
+      });
+      return request;
+    }),
+  },
+}));
+
+vi.mock('electron-store', () => ({
+  default: class {
+    private values: Record<string, unknown>;
+    constructor(options: { defaults: Record<string, unknown> }) {
+      this.values = structuredClone(options.defaults);
+    }
+    get(name: string) { return this.values[name]; }
+    set(name: string, value: unknown) { this.values[name] = value; }
+  },
+}));
 
 vi.mock('electron', () => ({
   app: {
@@ -29,30 +58,24 @@ vi.mock('child_process', () => ({
     if (cb) setTimeout(() => cb(null, { stdout: '', stderr: '' }), 10);
     return { kill: vi.fn() } as unknown;
   }),
-  spawn: vi.fn(() => ({
-    stdout: { on: vi.fn() },
-    stderr: { on: vi.fn() },
-    on: vi.fn((_event: string, cb: (...a: unknown[]) => void) => {
-      // Fire close immediately for determinism
-      setTimeout(() => cb(0), 10);
-      return { on: vi.fn() };
-    }),
-    kill: vi.fn(),
+  spawn: vi.fn(() => Object.assign(new EventEmitter(), {
+    stdout: new EventEmitter(),
+    stderr: new EventEmitter(),
+    kill: vi.fn(() => true),
   })),
 }));
 
-// Note: http is used at module level in gateway.ts via `http.get`.
-// Mocking it requires dynamic module replacement which is complex.
-// Core API tests are covered; HTTP-level behavior tested via integration.
 import * as gateway from './gateway';
 
 describe('gateway module', () => {
   beforeEach(() => {
-    vi.resetModules();
+    vi.clearAllMocks();
+    health.responses.length = 0;
   });
 
-  afterEach(() => {
-    vi.restoreAllMocks();
+  afterEach(async () => {
+    vi.useRealTimers();
+    await gateway.stopGateway();
   });
 
   it('exports getGatewayStatus as async function', () => {
@@ -67,9 +90,7 @@ describe('gateway module', () => {
 
   it('getGatewayStatus returns boolean even when http is unavailable', async () => {
     const result = await gateway.getGatewayStatus();
-    // When gateway is not running (default in test), returns { running: false }
-    // No error thrown
-    expect(result).toHaveProperty('running');
+    expect(result.running).toBe(false);
   });
 
   it('exports stopGateway as async function', () => {
@@ -88,9 +109,38 @@ describe('gateway module', () => {
     expect(typeof gateway.restartGateway).toBe('function');
   });
 
-  // Calls startGateway which attempts real HTTP health check — requires full HTTP mock
-  it.skip('restartGateway is callable without throwing', async () => {
-    await expect(gateway.restartGateway()).resolves.not.toThrow();
+  it('restarts cleanly when a separately managed gateway is already healthy', async () => {
+    vi.useFakeTimers();
+    health.responses.push(200);
+    const restart = gateway.restartGateway();
+    await vi.advanceTimersByTimeAsync(2000);
+    await expect(restart).resolves.toBeUndefined();
+    expect(health.drained).toHaveBeenCalledTimes(1);
+    expect(spawn).not.toHaveBeenCalled();
+    expect(exec).not.toHaveBeenCalled();
+  });
+
+  it('stopping during a health check cancels the pending launch', async () => {
+    const start = gateway.startGateway();
+    await gateway.stopGateway();
+    await start;
+    expect(spawn).not.toHaveBeenCalled();
+  });
+
+  it('shares concurrent starts and ignores the previous child closing late', async () => {
+    health.responses.push(0, 200, 0, 200);
+    await Promise.all([gateway.startGateway(), gateway.startGateway()]);
+    expect(spawn).toHaveBeenCalledTimes(1);
+    const first = vi.mocked(spawn).mock.results[0].value;
+    await gateway.stopGateway();
+    expect(first.kill).toHaveBeenCalledWith('SIGTERM');
+    await gateway.startGateway();
+    expect(spawn).toHaveBeenCalledTimes(2);
+    const second = vi.mocked(spawn).mock.results[1].value;
+    first.emit('close', 0);
+    await gateway.stopGateway();
+    expect(second.kill).toHaveBeenCalledWith('SIGTERM');
+    expect(exec).not.toHaveBeenCalled();
   });
 });
 
@@ -214,6 +264,6 @@ describe('gateway knowledge base', () => {
     gateway.recordFixAttempt('KB_TEST_ISSUE', 'restart_gateway', true, 300);
 
     const after = gateway.getKbStats();
-    expect(after.totalAttempts).toBeGreaterThanOrEqual(beforeAttempts);
+    expect(after.totalAttempts).toBe(beforeAttempts + 1);
   });
 });

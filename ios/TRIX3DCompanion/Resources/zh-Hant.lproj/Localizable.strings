@@ -825,19 +825,19 @@
 "schedule.load.sample" = "載入範例";
 
 // MARK: - Study Room
-" study.room.start.session" = "開始專注";
-" study.room.view.active" = "查看進行中";
-" study.room.leave" = "離開房間";
-" study.room.join" = "加入房間";
-" study.room.information" = "房間資訊";
-" study.room.session" = "會話";
-" study.room.settings" = "房間設定";
-" study.room.focus.duration" = "專注時長";
-" study.room.timer.settings" = "計時器設定";
+"study.room.start.session" = "開始專注";
+"study.room.view.active" = "查看進行中";
+"study.room.leave" = "離開房間";
+"study.room.join" = "加入房間";
+"study.room.information" = "房間資訊";
+"study.room.session" = "會話";
+"study.room.settings" = "房間設定";
+"study.room.focus.duration" = "專注時長";
+"study.room.timer.settings" = "計時器設定";
 
 // MARK: - Study Statistics
-" study.stats.title" = "學習統計";
-" study.stats.time.range" = "時間範圍";
+"study.stats.title" = "學習統計";
+"study.stats.time.range" = "時間範圍";
 
 // MARK: - AI Action Selector
 "ai.action.selected.chat" = "已選擇：AI聊天";
@@ -951,7 +951,7 @@
 "study.room.default.name" = "學習房間";
 "study.room.error.login.required" = "請先登入";
 "study.room.error.state.sync" = "房間已建立，但狀態同步失敗";
-"study.room.error.invalid.code" = "請輸入 6 位房間號";
+"study.room.error.invalid.code" = "請輸入完整的 ROOM_ 房間號或舊版 6 位房間號";
 "study.room.error.friend.room.unavailable" = "這位好友目前沒有可加入的房間";
 
 // MARK: - Study Statistics Additional
@@ -1323,3 +1323,17 @@
 "error.clawbot.not.paired" = "未配對任何裝置";
 "error.session.refreshing" = "正在重新整理連線...";
 "error.session.logging.out" = "正在登出...";
+"study.room.error.not.found" = "找不到該自習室";
+"study.room.error.full" = "自習室已滿";
+"study.room.error.leave.first" = "請先退出目前的房間";
+"study.room.error.busy" = "正在更新房間，請稍候";
+"study.room.error.invalid.state" = "請重新整理房間後再試";
+"study.room.remaining" = "剩餘時間";
+"study.room.action.next" = "開始下一輪";
+"study.room.reload" = "重新整理房間";
+"study.points.reward.description" = "學習 %d 分鐘";
+"study.timer.focus.time" = "專注時間";
+"study.timer.pause" = "暫停";
+"study.timer.resume" = "繼續";
+"study.timer.start" = "開始";
+"study.timer.settings" = "計時設定";

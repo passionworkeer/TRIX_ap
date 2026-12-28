@@ -1,3 +1,4 @@
+import { PYTHON_EXE } from '../helpers/python.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -28,7 +29,7 @@ function sha1(path) {
 
 async function runPythonAsync(args, options = {}) {
   return await new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn('D:/python/python.exe', args, options);
+    const child = spawn(PYTHON_EXE, args, options);
     let stdout = '';
     let stderr = '';
 
@@ -67,11 +68,10 @@ async function getFreePort() {
 test('Canvas skill install sync + generate flow', async () => {
   const tempRoot = mkdtempSync(join(tmpdir(), 'trix-canvas-skill-smoke-'));
   const workspace = join(tempRoot, 'workspace');
-  const PY = 'D:/python/python.exe';
   const outputPath = join(tempRoot, 'generated.png');
 
   const installProc = spawnSync(
-    PY,
+    PYTHON_EXE,
     [INSTALL_SCRIPT, '--workspace', workspace],
     { encoding: 'utf-8' },
   );

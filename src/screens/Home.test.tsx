@@ -4,7 +4,7 @@
  * Minimal tests to verify the Home screen renders without crashing.
  */
 import { describe, expect, it, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor, fireEvent } from '@testing-library/react';
+import { act, render, screen, waitFor, fireEvent } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { I18nextProvider } from 'react-i18next';
 import i18n from '../i18n';
@@ -20,15 +20,23 @@ vi.mock('react-router-dom', async () => {
   };
 });
 
+const channel = vi.hoisted(() => ({
+  paired: false, scope: 'pair', send: vi.fn(), success: vi.fn(), warning: vi.fn(),
+}));
+vi.mock('../contexts/AuthContext', () => ({ useAuth: () => ({ user: { id: 'viewer' } }) }));
+vi.mock('../features/chat/utils/nativeDraftKey', () => ({
+  nativeDraftKey: () => channel.paired ? channel.scope : null,
+}));
+
 // Mock ClawbotChannelContext
 vi.mock('../contexts/ClawbotChannelContext', () => ({
   useClawbotChannel: () => ({
-    isConnected: false,
-    isPaired: false,
+    isConnected: channel.paired,
+    isPaired: channel.paired,
     isReady: false,
     botState: 'idle',
     messages: [],
-    sendMessage: vi.fn(),
+    sendMessage: channel.send,
     pairWithCode: vi.fn(),
     pairWithQR: vi.fn(),
     unpair: vi.fn(),
@@ -41,8 +49,8 @@ vi.mock('../contexts/ClawbotChannelContext', () => ({
 
 vi.mock('../hooks/useNotification', () => ({
   useNotification: () => ({
-    showWarning: vi.fn(),
-    showSuccess: vi.fn(),
+    showWarning: channel.warning,
+    showSuccess: channel.success,
     showError: vi.fn(),
   }),
 }));
@@ -90,9 +98,13 @@ vi.mock('../features/schedule', () => ({
   ScheduleProvider: ({ children }: { children: React.ReactNode }) => <div data-testid="schedule-provider">{children}</div>,
 }));
 vi.mock('../features/location', () => ({
-  LocationPicker: ({ isOpen, onClose }: { isOpen: boolean; onClose: () => void }) =>
+  LocationPicker: ({ isOpen, onClose, onLocationSelected }: {
+    isOpen: boolean; onClose: () => void;
+    onLocationSelected: (selection: { name: string; latitude: number; longitude: number }) => void;
+  }) =>
     isOpen ? (
       <div data-testid="location-picker">
+        <button onClick={() => onLocationSelected({ name: 'fixture', latitude: 0, longitude: 0 })}>select</button>
         <button data-testid="location-close" onClick={onClose}>Close</button>
       </div>
     ) : null,
@@ -109,6 +121,8 @@ const TestWrapper: React.FC<{ children: React.ReactNode }> = ({ children }) => (
 describe('Home', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    channel.paired = false;
+    channel.scope = 'pair';
   });
 
   it('renders without crashing', async () => {
@@ -151,6 +165,35 @@ describe('Home', () => {
     await waitFor(() => {
       expect(mockNavigate).toHaveBeenCalled();
     });
+  });
+
+  it('only confirms location delivery after a successful send and keeps the picker open on failure', async () => {
+    channel.paired = true;
+    let fail!: () => void;
+    channel.send.mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = () => reject(new Error('offline')); }));
+    render(<TestWrapper><Home isUIVisible /></TestWrapper>);
+    fireEvent.click(await screen.findByTestId('workbench-location'));
+    fireEvent.click(await screen.findByText('select'));
+    fireEvent.click(screen.getByText('select'));
+    expect(channel.send).toHaveBeenCalledTimes(1);
+    expect(channel.success).not.toHaveBeenCalled();
+    await act(async () => fail());
+    expect(channel.warning).toHaveBeenCalledWith(expect.stringContaining('失败'));
+    expect(channel.success).not.toHaveBeenCalled();
+    expect(screen.getByTestId('location-picker')).toBeInTheDocument();
+    fireEvent.click(screen.getByText('select'));
+    await waitFor(() => expect(channel.success).toHaveBeenCalledTimes(1));
+    expect(screen.queryByTestId('location-picker')).toBeNull();
+  });
+
+  it('discards a late location selection after the pairing changed', async () => {
+    channel.paired = true;
+    render(<TestWrapper><Home isUIVisible /></TestWrapper>);
+    fireEvent.click(await screen.findByTestId('workbench-location'));
+    const selection = await screen.findByText('select');
+    channel.scope = 'next';
+    fireEvent.click(selection);
+    expect(channel.send).not.toHaveBeenCalled();
   });
 
   it('opens location picker when location card clicked', async () => {

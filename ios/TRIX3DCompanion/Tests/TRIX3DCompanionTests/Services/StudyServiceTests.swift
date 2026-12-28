@@ -65,7 +65,7 @@ final class StudyServiceTests: XCTestCase {
             createTestRoom(id: "room-2", name: "Study Room 2"),
             createTestRoom(id: "room-3", name: "Study Room 3")
         ]
-        mockAPIClient.mockStudyRooms = mockRooms
+        mockWebSocketManager.listedRooms = mockRooms.map { createTestRoomState(roomCode: $0.roomCode, hostUserId: $0.hostUserId) }
 
         // Act
         let result = await studyService.fetchStudyRooms()
@@ -74,7 +74,8 @@ final class StudyServiceTests: XCTestCase {
         switch result {
         case .success(let rooms):
             XCTAssertEqual(rooms.count, 3)
-            XCTAssertEqual(rooms[0].name, "Study Room 1")
+            XCTAssertEqual(rooms[0].name, "Room room-1")
+            XCTAssertEqual(rooms.map(\.roomCode), mockRooms.map(\.roomCode))
         case .failure(let error):
             XCTFail("Should succeed but got error: \(error)")
         }
@@ -98,7 +99,7 @@ final class StudyServiceTests: XCTestCase {
 
     func test_fetchStudyRooms_failure_withNetworkError() async throws {
         // Arrange
-        mockAPIClient.mockNetworkError = .noConnection
+        mockWebSocketManager.listError = .noConnection
 
         // Act
         let result = await studyService.fetchStudyRooms()
@@ -386,7 +387,7 @@ final class StudyServiceTests: XCTestCase {
         let mockRooms = [
             createTestRoom(id: "room-1", name: "Study Room 1")
         ]
-        mockAPIClient.mockStudyRooms = mockRooms
+        mockWebSocketManager.listedRooms = mockRooms.map { createTestRoomState(roomCode: $0.roomCode, hostUserId: $0.hostUserId) }
 
         // Act
         studyService.$studyRooms
@@ -444,10 +445,10 @@ final class StudyServiceTests: XCTestCase {
         XCTAssertEqual(notAuthenticated.localizedDescription, "You must be logged in to access study features")
 
         let roomNotFound = StudyError.roomNotFound
-        XCTAssertEqual(roomNotFound.localizedDescription, "Study room not found")
+        XCTAssertEqual(roomNotFound.localizedDescription, "study.room.error.not.found".localized)
 
         let roomFull = StudyError.roomFull
-        XCTAssertEqual(roomFull.localizedDescription, "This study room is full")
+        XCTAssertEqual(roomFull.localizedDescription, "study.room.error.full".localized)
 
         let noActiveSession = StudyError.noActiveSession
         XCTAssertEqual(noActiveSession.localizedDescription, "No active study session")
@@ -554,7 +555,7 @@ final class StudyServiceTests: XCTestCase {
         for i in 0..<memberCount {
             members.append(
                 StudyRoomMember(
-                    userId: "user-\(i)",
+                    userId: "user-\(i + 1)",
                     displayName: "User \(i)",
                     avatarUrl: nil,
                     joinedAt: Date(),
@@ -621,6 +622,14 @@ private final class MockClawbotChannelServiceForStudyService: ClawbotChannelServ
 
     var isConnected: Bool {
         connectionState == .connected
+    }
+
+    var listedRooms: [StudyRoomState] = []
+    var listError: NetworkError?
+
+    func listStudyRooms() async throws -> [StudyRoomState] {
+        if let listError { throw listError }
+        return listedRooms
     }
 
     var mockCreateRoomResponse: Result<StudyRoomState, Error>?
@@ -701,7 +710,7 @@ private final class MockClawbotChannelServiceForStudyService: ClawbotChannelServ
     private static func makeRoomState(roomCode: String, hostUserId: String, maxMembers: Int, memberCount: Int) -> StudyRoomState {
         let members = (0..<memberCount).map { index in
             StudyRoomMember(
-                userId: "user-\(index)",
+                userId: "user-\(index + 1)",
                 displayName: "User \(index)",
                 avatarUrl: nil,
                 joinedAt: Date(),

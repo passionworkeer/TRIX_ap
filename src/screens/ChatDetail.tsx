@@ -21,6 +21,8 @@ import { formatTime } from '../utils/dateFormat';
 import ChatHeader from '../components/chat/ChatHeader';
 import MessageList from '../components/chat/MessageList';
 import MessageInput from '../components/chat/MessageInput';
+import { useAuth } from '../contexts/AuthContext';
+import { nativeDraftKey } from '../features/chat/utils/nativeDraftKey';
 import type { NativeMessageAttachmentInput } from '../services/TrixNativeChannelClient';
 
 // UI Message interface
@@ -105,26 +107,46 @@ function nativeAttachmentToPreview(attachment: NativeMessageAttachmentInput): At
   };
 }
 
-const CLAWBOT_DRAFT_ATTACHMENTS_KEY = 'trix_clawbot_draft_attachments_v1';
-
-function loadPersistedQueuedAttachments(): NativeMessageAttachmentInput[] {
-  if (typeof window === 'undefined') {
-    return [];
-  }
-
+function loadDraft(key: string | null): AttachmentPreview[] {
+  if (!key || typeof window === 'undefined') return [];
   try {
-    const raw = window.sessionStorage.getItem(CLAWBOT_DRAFT_ATTACHMENTS_KEY);
-    if (!raw) {
-      return [];
-    }
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    const parsed: unknown = JSON.parse(window.sessionStorage.getItem(key) ?? '[]');
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(item => item && typeof item.uploadId === 'string' && typeof item.url === 'string')
+      .map(nativeAttachmentToPreview);
   } catch {
     return [];
   }
 }
 
+// React Router can reuse this screen across accounts and recipients. Start a
+// new component lifetime so late results cannot write into the next draft.
 const ChatDetail: React.FC = () => {
+  const { user } = useAuth();
+  const { isPaired } = useClawbotChannel();
+  const { state } = useLocation();
+  const { friendId } = useParams();
+  const recipient = friendId || state?.friendId || 'clawbot';
+  const bot = recipient === 'clawbot' || recipient === 'clawbot_channel';
+  const draftKey = bot && isPaired ? nativeDraftKey(user?.id) : null;
+  return (
+    <ConversationDetail
+      key={JSON.stringify([user?.id, recipient, draftKey])}
+      draftKey={draftKey}
+      ownerId={user?.id}
+    />
+  );
+};
+
+const ConversationDetail: React.FC<{ draftKey: string | null; ownerId?: string }> = ({ draftKey, ownerId }) => {
+  const active = useRef(true);
+  const draftRevision = useRef(0);
+  const nextTempId = useRef(0);
+  useEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
   const navigate = useNavigate();
   const location = useLocation();
   const params = useParams();
@@ -135,23 +157,20 @@ const ChatDetail: React.FC = () => {
   // 优先从 URL 参数获取 friendId，否则从 location.state 获取。
   const urlFriendId = params.friendId;
   const stateData = location.state || {};
-  const autoSendPrompt = typeof stateData.autoSendPrompt === 'string' ? stateData.autoSendPrompt.trim() : '';
 
   const [friendData, setFriendData] = useState<{
     name: string;
     avatar: string;
     isBot: boolean;
     friendId: string;
-    photoUri: string | null;
   }>({
     name: stateData.name || 'TRIX 原生助手',
     avatar: stateData.avatar || IMAGES.WIZARD_BOY_LOGIN,
     isBot: stateData.isBot ?? true,
     friendId: urlFriendId || stateData.friendId || 'clawbot',
-    photoUri: stateData.photoUri || null
   });
 
-  const { name, avatar, isBot, friendId, photoUri } = friendData;
+  const { name, avatar, isBot, friendId } = friendData;
   const isBotConversation = friendId === 'clawbot' || friendId === 'clawbot_channel';
 
   const [friendLastActive, setFriendLastActive] = useState<string | null>(null);
@@ -192,7 +211,6 @@ const ChatDetail: React.FC = () => {
           avatar: friend.avatar_url || IMAGES.SHIBA_AVATAR,
           isBot: false,
           friendId: friend.friend_id,
-          photoUri: null
         });
       }
     } catch (error) {
@@ -200,11 +218,7 @@ const ChatDetail: React.FC = () => {
     }
   };
 
-  const [attachmentPreviews, setAttachmentPreviews] = useState<AttachmentPreview[]>([]);
-  const [queuedNativeAttachments, setQueuedNativeAttachments] = useState<NativeMessageAttachmentInput[]>(loadPersistedQueuedAttachments);
-  const effectiveAttachmentPreviews = attachmentPreviews.length > 0
-    ? attachmentPreviews
-    : queuedNativeAttachments.map(nativeAttachmentToPreview);
+  const [attachmentPreviews, setAttachmentPreviews] = useState<AttachmentPreview[]>(() => loadDraft(draftKey));
 
   // Clawbot Channel connection
   const {
@@ -233,6 +247,8 @@ const ChatDetail: React.FC = () => {
     continuous: false,
     interimResults: true,
     onResult: (text) => {
+      if (!active.current) return;
+      draftRevision.current++;
       setInput(prev => prev + text);
     },
     onError: (err) => {
@@ -254,25 +270,15 @@ const ChatDetail: React.FC = () => {
   const uploadingFile = uploadingFileCount > 0;
 
   useEffect(() => {
-    if (typeof window === 'undefined') {
-      return;
+    if (!draftKey || typeof window === 'undefined') return;
+    const uploaded = attachmentPreviews.filter(item => item.uploadId).map(previewToNativeAttachment);
+    try {
+      if (uploaded.length) window.sessionStorage.setItem(draftKey, JSON.stringify(uploaded));
+      else window.sessionStorage.removeItem(draftKey);
+    } catch {
+      // Storage can be unavailable or full. Keep the active draft in memory.
     }
-
-    if (!isBotConversation) {
-      window.sessionStorage.removeItem(CLAWBOT_DRAFT_ATTACHMENTS_KEY);
-      return;
-    }
-
-    if (queuedNativeAttachments.length === 0) {
-      window.sessionStorage.removeItem(CLAWBOT_DRAFT_ATTACHMENTS_KEY);
-      return;
-    }
-
-    window.sessionStorage.setItem(
-      CLAWBOT_DRAFT_ATTACHMENTS_KEY,
-      JSON.stringify(queuedNativeAttachments),
-    );
-  }, [isBotConversation, queuedNativeAttachments]);
+  }, [draftKey, attachmentPreviews]);
 
   // 分页加载状态
   const [hasMoreMessages, setHasMoreMessages] = useState(false);
@@ -280,31 +286,10 @@ const ChatDetail: React.FC = () => {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const autoPromptPrefilledRef = useRef(false);
-  const autoSendTriggeredRef = useRef(false);
 
   // 语音录音状态
   const [showVoiceRecorder, setShowVoiceRecorder] = useState(false);
   const [isUploadingVoice, setIsUploadingVoice] = useState(false);
-
-  // 当 photoUri 变化时，将其加入附件列表。
-  useEffect(() => {
-    if (photoUri && !attachmentPreviews.some(p => p.uri === photoUri)) {
-      setAttachmentPreviews(prev => [...prev, {
-        uri: photoUri,
-        type: 'image/jpeg',
-        category: 'image',
-        metadata: {}
-      }]);
-    }
-  }, [photoUri]);
-
-  // 从快照进入时，先把自动提示词填入输入框（可编辑）
-  useEffect(() => {
-    if (!autoSendPrompt || autoPromptPrefilledRef.current) return;
-    setInput(autoSendPrompt);
-    autoPromptPrefilledRef.current = true;
-  }, [autoSendPrompt]);
 
   useEffect(() => {
     setSelectedAIAction(detectAIActionFromInput(input));
@@ -376,7 +361,8 @@ const ChatDetail: React.FC = () => {
 
         // 获取当前用户 ID。
         const { data: { session } } = await supabase.auth.getSession();
-        if (session?.user) {
+        if (!active.current || !session?.user || (ownerId && ownerId !== session.user.id)) return;
+        if (session.user) {
           setCurrentUserId(session.user.id);
 
           // 计算会话 ID。
@@ -387,14 +373,15 @@ const ChatDetail: React.FC = () => {
         }
 
         const result = await getChatHistory(friendId);
+        if (!active.current) return;
         const uiMessages = result.messages.map(convertDbMessageToUI);
-        setMessages(uiMessages);
+        setMessages(current => mergeMessages(uiMessages, current));
         setHasMoreMessages(result.hasMore);
 
         // 标记消息为已读。
         await markMessagesAsRead(friendId);
       } catch (error) {
-        handleError(error, '加载聊天记录失败');
+        if (active.current) handleError(error, '加载聊天记录失败');
       } finally {
         setLoading(false);
       }
@@ -635,25 +622,30 @@ const ChatDetail: React.FC = () => {
 
 
   const handleSend = async (overrideText?: string) => {
+    if (uploadingFile || isUploadingVoice) return;
+    if (isBotConversation && (!isPaired || !draftKey || nativeDraftKey(ownerId) !== draftKey)) return;
+
     // 检查是否有媒体或文本
     const draftText = String(overrideText ?? input ?? '');
-    const hasMedia = effectiveAttachmentPreviews.length > 0;
+    const hasMedia = attachmentPreviews.length > 0;
     const hasText = draftText.trim().length > 0;
 
-    if (!hasMedia && !hasText) return;
+    if ((!hasMedia && !hasText) || !active.current) return;
 
+    const revision = ++draftRevision.current;
+    const restoreDraft = () => {
+      if (!active.current || revision !== draftRevision.current) return;
+      setInput(draftText);
+      setAttachmentPreviews(attachmentPreviews);
+    };
     const messageText = draftText.trim();
 
     // 从 attachmentPreviews 获取媒体数据（使用第一个）
-    const mediaData = hasMedia ? effectiveAttachmentPreviews[0] : null;
+    const mediaData = hasMedia ? attachmentPreviews[0] : null;
 
     // 特殊处理：机器人会话直接发送到新原生通道，不保存到 Supabase
     if (isBotConversation) {
-      const nativeAttachments = queuedNativeAttachments.length > 0
-        ? queuedNativeAttachments
-        : effectiveAttachmentPreviews.map(previewToNativeAttachment);
-      const previewsToRestore = effectiveAttachmentPreviews;
-
+      const nativeAttachments = attachmentPreviews.map(previewToNativeAttachment);
       const botContentType: 'text' | 'image' | 'video' | 'file' | 'mixed' | 'voice' = hasMedia
         ? nativeAttachments.length === 1 && nativeAttachments[0]?.kind === 'audio' && !hasText
           ? 'voice'
@@ -669,12 +661,6 @@ const ChatDetail: React.FC = () => {
       try {
         setInput('');
         setAttachmentPreviews([]);
-        setQueuedNativeAttachments(() => {
-          if (typeof window !== 'undefined') {
-            window.sessionStorage.removeItem(CLAWBOT_DRAFT_ATTACHMENTS_KEY);
-          }
-          return [];
-        });
         await clawbotSendMessage(
           messageText,
           botContentType,
@@ -684,14 +670,8 @@ const ChatDetail: React.FC = () => {
           nativeAttachments,
         );
       } catch (error) {
-        setInput(messageText);
-        setAttachmentPreviews(previewsToRestore);
-        setQueuedNativeAttachments(() => {
-          if (typeof window !== 'undefined') {
-            window.sessionStorage.setItem(CLAWBOT_DRAFT_ATTACHMENTS_KEY, JSON.stringify(nativeAttachments));
-          }
-          return nativeAttachments;
-        });
+        if (!active.current) return;
+        restoreDraft();
         showError('发送失败，请重试');
       }
       return;
@@ -714,7 +694,7 @@ const ChatDetail: React.FC = () => {
 
     // 临时显示用户消息(乐观更新 UI)
     const tempUserMessage: UIMessage = {
-      id: `temp-${Date.now()}`,
+      id: `temp-${++nextTempId.current}`,
       sender: 'user',
       text: messageText,
       timestamp: timeString,
@@ -747,31 +727,29 @@ const ChatDetail: React.FC = () => {
             category: mediaData.category,
             metadata: mediaData.metadata ?? {},
           },
-          messageType as 'image' | 'video' | 'file' | 'mixed'
+          messageType as 'image' | 'video' | 'file' | 'mixed',
+          ownerId,
         );
       } else {
-        messageId = await dbSendMessage(friendId, 'user', messageText);
+        messageId = await dbSendMessage(friendId, 'user', messageText, ownerId);
       }
 
-      // 用真实数据库 ID 替换临时 ID
-      if (messageId) {
-        setMessages(prev =>
-          prev.map(msg =>
-            msg.id === tempUserMessage.id
-              ? { ...msg, id: messageId }
-              : msg
-          )
-        );
-      }
-    } catch (error) {
-      // 发送失败，移除临时消息
+      if (!messageId) throw new Error('未收到发送确认');
+      setMessages(prev => mergeMessages(
+        prev.filter(msg => msg.id !== tempUserMessage.id),
+        [{ ...tempUserMessage, id: messageId }],
+      ));
+    } catch {
+      if (!active.current) return;
       setMessages(prev => prev.filter(msg => msg.id !== tempUserMessage.id));
+      restoreDraft();
       showError('发送消息失败，请检查网络连接');
     }
   };
 
   // 处理语音消息发送
   const handleVoiceSend = async (audioBlob: Blob, duration: number) => {
+    const tempId = `temp-${++nextTempId.current}`;
     setIsUploadingVoice(true);
     setShowVoiceRecorder(false);
 
@@ -782,6 +760,7 @@ const ChatDetail: React.FC = () => {
 
       if (isBotConversation) {
         const uploaded = await uploadAttachment(audioFile, { kind: 'audio', fileName: audioFile.name });
+        if (!active.current || nativeDraftKey(ownerId) !== draftKey) return;
         await clawbotSendMessage(
           '',
           'voice',
@@ -806,10 +785,11 @@ const ChatDetail: React.FC = () => {
       }
 
       const result = await uploadAudio(audioFile);
+      if (!active.current) return;
       const timeString = formatTime(new Date());
 
       const tempUserMessage: UIMessage = {
-        id: `temp-${Date.now()}`,
+        id: tempId,
         sender: 'user',
         text: '',
         timestamp: timeString,
@@ -834,35 +814,21 @@ const ChatDetail: React.FC = () => {
           metadata: { duration },
         },
         'voice',
+        ownerId,
       );
-
-      if (messageId) {
-        setMessages(prev =>
-          prev.map(msg =>
-            msg.id === tempUserMessage.id
-              ? { ...msg, id: messageId }
-              : msg,
-          ),
-        );
-      }
-    } catch (error) {
+      if (!messageId) throw new Error('未收到发送确认');
+      setMessages(prev => mergeMessages(
+        prev.filter(msg => msg.id !== tempId),
+        [{ ...tempUserMessage, id: messageId }],
+      ));
+    } catch {
+      if (!active.current) return;
+      setMessages(prev => prev.filter(msg => msg.id !== tempId));
       showError('发送语音消息失败，请重试');
     } finally {
       setIsUploadingVoice(false);
     }
   };
-
-  // 快照入口：图片预览就绪后自动发送一次到 Clawbot
-  useEffect(() => {
-    if (!autoSendPrompt || autoSendTriggeredRef.current) return;
-    if (!isBotConversation || !isPaired) return;
-
-    const mediaReady = !photoUri || effectiveAttachmentPreviews.some(preview => preview.uri === photoUri);
-    if (!mediaReady) return;
-
-    autoSendTriggeredRef.current = true;
-    void handleSend(autoSendPrompt);
-  }, [autoSendPrompt, isBotConversation, isPaired, effectiveAttachmentPreviews, photoUri]);
 
   // Handle file upload
   const handleFileUpload = async (file: File) => {
@@ -892,24 +858,7 @@ const ChatDetail: React.FC = () => {
           fileName: file.name,
           kind: previewCategory === 'audio' ? 'audio' : previewCategory,
         });
-        const queuedAttachment: NativeMessageAttachmentInput = {
-          uploadId: uploaded.attachmentId,
-          kind: uploaded.kind,
-          url: uploaded.url,
-          mimeType: uploaded.mimeType,
-          fileName: uploaded.fileName,
-          size: uploaded.size,
-          width: uploaded.width,
-          height: uploaded.height,
-          duration: uploaded.duration,
-        };
-        setQueuedNativeAttachments((prev) => {
-          const next = [...prev, queuedAttachment];
-          if (typeof window !== 'undefined') {
-            window.sessionStorage.setItem(CLAWBOT_DRAFT_ATTACHMENTS_KEY, JSON.stringify(next));
-          }
-          return next;
-        });
+        if (!active.current || nativeDraftKey(ownerId) !== draftKey) return;
         setAttachmentPreviews(prev => [...prev, {
           uri: uploaded.url,
           type: uploaded.mimeType,
@@ -942,14 +891,7 @@ const ChatDetail: React.FC = () => {
       }]);
 
     } catch (error) {
-      handleError(error, '文件上传失败，请重试');
-      setAttachmentPreviews([]);
-      setQueuedNativeAttachments(() => {
-        if (typeof window !== 'undefined') {
-          window.sessionStorage.removeItem(CLAWBOT_DRAFT_ATTACHMENTS_KEY);
-        }
-        return [];
-      });
+      if (active.current) handleError(error, '文件上传失败，请重试');
       if (fileInputRef.current) {
         fileInputRef.current.value = '';
       }
@@ -961,25 +903,25 @@ const ChatDetail: React.FC = () => {
   // 处理文件选择（支持多附件）
   const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files ?? []);
+    e.target.value = '';
+    if (!files.length) return;
+    // The friend API persists one media record per message. Keep the first
+    // selection intact instead of silently discarding additional files.
+    if (!isBotConversation && (files.length > 1 || attachmentPreviews.length || uploadingFile)) {
+      showWarning('好友消息一次只能发送一个附件，请先发送或移除当前附件');
+      return;
+    }
+    if (isBotConversation && (!isPaired || !draftKey || nativeDraftKey(ownerId) !== draftKey)) return;
+    draftRevision.current++;
     for (const file of files) {
+      if (!active.current) break;
       await handleFileUpload(file);
     }
-    e.target.value = '';
   };
 
   const handleRemoveAttachment = (index: number) => {
+    draftRevision.current++;
     setAttachmentPreviews(prev => prev.filter((_, i) => i !== index));
-    setQueuedNativeAttachments((prev) => {
-      const next = prev.filter((_, i) => i !== index);
-      if (typeof window !== 'undefined') {
-        if (next.length === 0) {
-          window.sessionStorage.removeItem(CLAWBOT_DRAFT_ATTACHMENTS_KEY);
-        } else {
-          window.sessionStorage.setItem(CLAWBOT_DRAFT_ATTACHMENTS_KEY, JSON.stringify(next));
-        }
-      }
-      return next;
-    });
   };
 
   const handleAIActionSelect = (action: AIActionId) => {
@@ -1039,9 +981,9 @@ const ChatDetail: React.FC = () => {
         isBotConversation={isBotConversation}
         isPaired={isPaired}
         uploadingFile={uploadingFile}
-        attachmentPreviews={effectiveAttachmentPreviews}
+        attachmentPreviews={attachmentPreviews}
         selectedAIAction={selectedAIAction}
-        onInputChange={setInput}
+        onInputChange={text => { draftRevision.current++; setInput(text); }}
         onInputFocus={() => setIsInputFocused(true)}
         onInputBlur={() => setIsInputFocused(false)}
         onSend={handleSend}

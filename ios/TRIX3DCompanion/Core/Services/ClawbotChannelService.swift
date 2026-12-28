@@ -31,21 +31,12 @@ private final class NativeWebSocketClient: NSObject, URLSessionWebSocketDelegate
     // MARK: - Properties
 
     private var webSocketTask: URLSessionWebSocketTask?
-    private let queue: DispatchQueue
-    private var isReceiving = false
     private var messageHandler: ((Event) -> Void)?
     private lazy var session: URLSession = {
         let config = URLSessionConfiguration.default
         config.waitsForConnectivity = true
         return URLSession(configuration: config, delegate: self, delegateQueue: nil)
     }()
-
-    // MARK: - Initialization
-
-    override init() {
-        self.queue = DispatchQueue(label: "com.trix3d.websocket", qos: .userInitiated)
-        super.init()
-    }
 
     // MARK: - Connection
 
@@ -59,42 +50,23 @@ private final class NativeWebSocketClient: NSObject, URLSessionWebSocketDelegate
             request.setValue(protocols.joined(separator: ", "), forHTTPHeaderField: "Sec-WebSocket-Protocol")
         }
 
-        webSocketTask = session.webSocketTask(with: request)
-        webSocketTask?.resume()
-
-        startReceiving()
+        let task = session.webSocketTask(with: request)
+        webSocketTask = task
+        task.resume()
+        receiveNext(on: task)
     }
 
     /// 断开连接
     func disconnect() {
-        isReceiving = false
         webSocketTask?.cancel(with: .goingAway, reason: nil)
         webSocketTask = nil
     }
 
-    /// 发送消息
-    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
-        guard let task = webSocketTask else {
-            completion(ClawbotError.notConnected)
-            return
-        }
-
-        let message = URLSessionWebSocketTask.Message.data(data)
-        task.send(message) { error in
-            completion(error)
-        }
-    }
-
-    /// 接收文本消息
-    func send(_ text: String, completion: @escaping (Error?) -> Void) {
-        guard let task = webSocketTask else {
-            completion(ClawbotError.notConnected)
-            return
-        }
-
-        let message = URLSessionWebSocketTask.Message.string(text)
-        task.send(message) { error in
-            completion(error)
+    func ping() {
+        guard let task = webSocketTask else { return }
+        task.sendPing { [weak self] error in
+            guard let error else { return }
+            DispatchQueue.main.async { [weak self] in self?.closed(task, error: error) }
         }
     }
 
@@ -105,81 +77,47 @@ private final class NativeWebSocketClient: NSObject, URLSessionWebSocketDelegate
 
     // MARK: - Private
 
-    private func startReceiving() {
-        guard !isReceiving else { return }
-        isReceiving = true
-
-        receiveNext()
-    }
-
-    private func receiveNext() {
-        guard isReceiving, let task = webSocketTask else { return }
-
+    // All socket changes and event delivery run on the main queue. Completion
+    // callbacks from a cancelled task must not reconnect or read its successor.
+    private func receiveNext(on task: URLSessionWebSocketTask) {
         task.receive { [weak self] result in
-            guard let self = self else { return }
-
-            switch result {
-            case .success(let message):
-                switch message {
-                case .data(let data):
-                    self.queue.async {
-                        self.messageHandler?(.message(data))
+            DispatchQueue.main.async {
+                guard let self, self.webSocketTask === task else { return }
+                switch result {
+                case .success(let frame):
+                    switch frame {
+                    case .data(let data): self.messageHandler?(.message(data))
+                    case .string(let text): self.messageHandler?(.message(Data(text.utf8)))
+                    @unknown default: break
                     }
-                case .string(let text):
-                    if let data = text.data(using: .utf8) {
-                        self.queue.async {
-                            self.messageHandler?(.message(data))
-                        }
-                    }
-                @unknown default:
-                    break
-                }
-                // 继续接收下一条消息
-                self.receiveNext()
-
-            case .failure(let error):
-                self.isReceiving = false
-                self.queue.async {
-                    self.messageHandler?(.disconnected(error))
+                    if self.webSocketTask === task { self.receiveNext(on: task) }
+                case .failure(let error):
+                    self.closed(task, error: error)
                 }
             }
         }
     }
 
-    func urlSession(
-        _ session: URLSession,
-        webSocketTask: URLSessionWebSocketTask,
-        didOpenWithProtocol `protocol`: String?
-    ) {
-        guard webSocketTask == self.webSocketTask else { return }
-        queue.async {
+    private func closed(_ task: URLSessionWebSocketTask, error: Error?) {
+        guard task === webSocketTask else { return }
+        disconnect()
+        messageHandler?(.disconnected(error))
+    }
+
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask,
+                    didOpenWithProtocol protocolName: String?) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.webSocketTask === webSocketTask else { return }
             self.messageHandler?(.connected(Data()))
         }
     }
 
-    func urlSession(
-        _ session: URLSession,
-        webSocketTask: URLSessionWebSocketTask,
-        didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
-        reason: Data?
-    ) {
-        guard webSocketTask == self.webSocketTask else { return }
-        isReceiving = false
-        queue.async {
-            self.messageHandler?(.disconnected(nil))
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask,
+                    didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        DispatchQueue.main.async { [weak self] in
+            self?.closed(webSocketTask, error: nil)
         }
     }
-}
-
-// MARK: - WebSocket Protocol Interface
-
-/// 统一协议接口 - 同时支持 Socket.IO 风格事件和原生 WebSocket
-private protocol WebSocketClientProtocol: AnyObject {
-    func connect(to url: URL, protocols: [String])
-    func disconnect()
-    func send(_ data: Data, completion: @escaping (Error?) -> Void)
-    func send(_ text: String, completion: @escaping (Error?) -> Void)
-    func setMessageHandler(_ handler: @escaping (NativeWebSocketClient.Event) -> Void)
 }
 
 // MARK: - HTTP Client for REST API
@@ -297,8 +235,8 @@ private final class ChannelHTTPClient: @unchecked Sendable {
         request.setValue(clientToken, forHTTPHeaderField: "X-Trix-Client-Token")
         request.httpBody = data
 
-        queue.async { [weak self] in
-            self?.session.dataTask(with: request) { data, response, error in
+        queue.async { [session, request] in
+            session.dataTask(with: request) { data, response, error in
                 if let error = error {
                     completion(.failure(error))
                     return
@@ -416,8 +354,8 @@ private final class ChannelHTTPClient: @unchecked Sendable {
             return
         }
 
-        queue.async { [weak self] in
-            self?.session.dataTask(with: request) { data, response, error in
+        queue.async { [session, request] in
+            session.dataTask(with: request) { data, response, error in
                 if let error = error {
                     completion(.failure(error))
                     return
@@ -445,8 +383,8 @@ private final class ChannelHTTPClient: @unchecked Sendable {
             request.setValue(value, forHTTPHeaderField: key)
         }
 
-        queue.async { [weak self] in
-            self?.session.dataTask(with: request) { data, response, error in
+        queue.async { [session, request] in
+            session.dataTask(with: request) { data, response, error in
                 if let error = error {
                     completion(.failure(error))
                     return
@@ -469,28 +407,6 @@ private final class ChannelHTTPClient: @unchecked Sendable {
         return ["Authorization": "Bearer \(accessToken)"]
     }
 
-    private func get(_ path: String, completion: @escaping (Result<Data, Error>) -> Void) {
-        guard let url = URL(string: baseURL + path) else {
-            completion(.failure(ClawbotError.invalidResponse))
-            return
-        }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-
-        queue.async { [weak self] in
-            self?.session.dataTask(with: request) { data, _, error in
-                if let error = error {
-                    completion(.failure(error))
-                } else if let data = data {
-                    completion(.success(data))
-                } else {
-                    completion(.failure(ClawbotError.invalidResponse))
-                }
-            }.resume()
-        }
-    }
-
     private func delete(_ path: String, headers: [String: String] = [:], completion: @escaping (Result<Void, Error>) -> Void) {
         guard let url = URL(string: baseURL + path) else {
             completion(.failure(ClawbotError.invalidResponse))
@@ -503,8 +419,8 @@ private final class ChannelHTTPClient: @unchecked Sendable {
             request.setValue(value, forHTTPHeaderField: key)
         }
 
-        queue.async { [weak self] in
-            self?.session.dataTask(with: request) { _, _, error in
+        queue.async { [session, request] in
+            session.dataTask(with: request) { _, _, error in
                 if let error = error {
                     completion(.failure(error))
                 } else {
@@ -514,128 +430,9 @@ private final class ChannelHTTPClient: @unchecked Sendable {
         }
     }
 
-    // MARK: - Study Room
-
-    /// 创建学习房间 - POST /api/study-rooms
-    func createStudyRoom(userId: String, displayName: String, avatarUrl: String?, maxMembers: Int?, completion: @escaping (Result<StudyRoomResponse, Error>) -> Void) {
-        var body: [String: Any] = [
-            "userId": userId,
-            "displayName": displayName
-        ]
-        if let avatarUrl = avatarUrl { body["avatarUrl"] = avatarUrl }
-        if let maxMembers = maxMembers { body["maxMembers"] = maxMembers }
-
-        post("/api/study-rooms", body: body) { result in
-            switch result {
-            case .success(let data):
-                do {
-                    let response = try JSONDecoder().decode(StudyRoomResponse.self, from: data)
-                    completion(.success(response))
-                } catch {
-                    completion(.failure(error))
-                }
-            case .failure(let error):
-                completion(.failure(error))
-            }
-        }
-    }
-
-    /// 加入学习房间 - POST /api/study-rooms/:roomCode/join
-    func joinStudyRoom(roomCode: String, userId: String, displayName: String, avatarUrl: String?, completion: @escaping (Result<StudyRoomResponse, Error>) -> Void) {
-        var body: [String: Any] = [
-            "userId": userId,
-            "displayName": displayName
-        ]
-        if let avatarUrl = avatarUrl { body["avatarUrl"] = avatarUrl }
-
-        post("/api/study-rooms/\(roomCode)/join", body: body) { result in
-            switch result {
-            case .success(let data):
-                do {
-                    let response = try JSONDecoder().decode(StudyRoomResponse.self, from: data)
-                    completion(.success(response))
-                } catch {
-                    completion(.failure(error))
-                }
-            case .failure(let error):
-                completion(.failure(error))
-            }
-        }
-    }
-
-    /// 离开学习房间 - POST /api/study-rooms/:roomCode/leave
-    func leaveStudyRoom(roomCode: String, userId: String, completion: @escaping (Result<StudyRoomResponse, Error>) -> Void) {
-        let body: [String: Any] = ["userId": userId]
-
-        post("/api/study-rooms/\(roomCode)/leave", body: body) { result in
-            switch result {
-            case .success(let data):
-                do {
-                    let response = try JSONDecoder().decode(StudyRoomResponse.self, from: data)
-                    completion(.success(response))
-                } catch {
-                    completion(.failure(error))
-                }
-            case .failure(let error):
-                completion(.failure(error))
-            }
-        }
-    }
-
-    /// 学习房间主机操作 - POST /api/study-rooms/:roomCode/action
-    func hostActionStudyRoom(roomCode: String, userId: String, action: String, completion: @escaping (Result<StudyRoomResponse, Error>) -> Void) {
-        let body: [String: Any] = [
-            "userId": userId,
-            "action": action
-        ]
-
-        post("/api/study-rooms/\(roomCode)/action", body: body) { result in
-            switch result {
-            case .success(let data):
-                do {
-                    let response = try JSONDecoder().decode(StudyRoomResponse.self, from: data)
-                    completion(.success(response))
-                } catch {
-                    completion(.failure(error))
-                }
-            case .failure(let error):
-                completion(.failure(error))
-            }
-        }
-    }
-
-    /// 获取学习房间状态 - GET /api/study-rooms/:roomCode
-    func getStudyRoom(roomCode: String, completion: @escaping (Result<StudyRoomResponse, Error>) -> Void) {
-        get("/api/study-rooms/\(roomCode)") { result in
-            switch result {
-            case .success(let data):
-                do {
-                    let response = try JSONDecoder().decode(StudyRoomResponse.self, from: data)
-                    completion(.success(response))
-                } catch {
-                    completion(.failure(error))
-                }
-            case .failure(let error):
-                completion(.failure(error))
-            }
-        }
-    }
-
-    /// 获取所有学习房间 - GET /api/study-rooms
-    func listStudyRooms(completion: @escaping (Result<StudyRoomListResponse, Error>) -> Void) {
-        get("/api/study-rooms") { result in
-            switch result {
-            case .success(let data):
-                do {
-                    let response = try JSONDecoder().decode(StudyRoomListResponse.self, from: data)
-                    completion(.success(response))
-                } catch {
-                    completion(.failure(error))
-                }
-            case .failure(let error):
-                completion(.failure(error))
-            }
-        }
+    func studyRooms(userID: String, conversationID: String, clientToken: String) -> ClawbotRoomAPI {
+        ClawbotRoomAPI(baseURL: baseURL, conversationID: conversationID,
+                        clientToken: clientToken, userID: userID, session: session)
     }
 }
 
@@ -667,56 +464,6 @@ struct PairingRecord: Codable {
     let pairedDeviceName: String?
 }
 
-/// 消息响应
-struct MessageResponse: Codable {
-    struct MessageEnvelope: Codable {
-        let id: String
-    }
-
-    let message: MessageEnvelope?
-
-    var messageId: String? {
-        message?.id
-    }
-}
-
-struct ConversationMessagesResponse: Codable {
-    struct MessageAttachment: Codable {
-        let id: String?
-        let publicUrl: String?
-        let url: String?
-        let mimeType: String?
-    }
-
-    struct MessageItem: Codable {
-        let id: String
-        let direction: String?
-        let text: String?
-        let attachments: [MessageAttachment]?
-        let senderId: String?
-        let createdAt: Int?
-        let replyToMessageId: String?
-    }
-
-    let messages: [MessageItem]
-    let agentOnline: Bool?
-}
-
-// MARK: - Study Room API Response Models
-
-/// 学习房间响应
-struct StudyRoomResponse: Codable {
-    let success: Bool
-    let room: StudyRoomState?
-    let error: String?
-}
-
-/// 学习房间列表响应
-struct StudyRoomListResponse: Codable {
-    let success: Bool
-    let rooms: [StudyRoomState]?
-}
-
 /// 媒体上传响应
 struct MediaUploadResponse: Codable {
     struct Attachment: Codable {
@@ -735,31 +482,6 @@ struct MediaUploadResponse: Codable {
 }
 
 // MARK: - Types
-
-/// 消息内容类型
-enum ClawbotMessageContentType: String, Codable {
-    case text
-    case image
-    case video
-    case file
-    case mixed
-}
-
-/// Clawbot 消息
-struct ClawbotMessage: Codable, Identifiable, Equatable {
-    let id: String
-    let content: String
-    let contentType: ClawbotMessageContentType
-    let mediaUrl: String?
-    let mediaMimeType: String?
-    let timestamp: Date
-    let sender: MessageSender
-
-    enum MessageSender: String, Codable {
-        case user
-        case bot
-    }
-}
 
 /// 连接状态
 enum ClawbotConnectionState: Equatable {
@@ -839,12 +561,28 @@ protocol ClawbotChannelServiceProtocol: ObservableObject {
     func sendMessageWithCallback(_ content: String, contentType: ClawbotMessageContentType, mediaUrl: String?, mediaMimeType: String?, mediaData: Data?, mediaFileName: String?, completion: @escaping (Result<String, Error>) -> Void) async throws
 
     // Study Room
+    var studyRoomStatePublisher: AnyPublisher<StudyRoomState?, Never> { get }
+    func listStudyRooms() async throws -> [StudyRoomState]
+    func getStudyRoom(roomCode: String) async throws -> StudyRoomState
+    func hostActionStudyRoom(roomCode: String, action: StudyRoomHostAction, durationMinutes: Int?) async throws -> StudyRoomState
     func createStudyRoom(displayName: String, avatarUrl: String?, maxMembers: Int?) async throws -> StudyRoomState
     func joinStudyRoom(roomCode: String, displayName: String, avatarUrl: String?) async throws -> StudyRoomState
     func leaveStudyRoom(roomCode: String?) async throws
     func hostActionStudyRoom(roomCode: String, action: StudyRoomHostAction) async throws -> StudyRoomState
 }
 
+// Legacy adapters do not expose room discovery or a live feed.
+extension ClawbotChannelServiceProtocol {
+    var studyRoomStatePublisher: AnyPublisher<StudyRoomState?, Never> {
+        Empty(completeImmediately: false).eraseToAnyPublisher()
+    }
+
+    func listStudyRooms() async throws -> [StudyRoomState] { throw ClawbotError.notConnected }
+    func getStudyRoom(roomCode: String) async throws -> StudyRoomState { throw ClawbotError.notConnected }
+    func hostActionStudyRoom(roomCode: String, action: StudyRoomHostAction, durationMinutes: Int?) async throws -> StudyRoomState {
+        try await hostActionStudyRoom(roomCode: roomCode, action: action)
+    }
+}
 
 struct ClawbotStudyRoomState: Codable {
     let roomCode: String
@@ -912,14 +650,12 @@ final class ClawbotChannelService: ObservableObject, ClawbotChannelServiceProtoc
     private let heartbeatInterval: TimeInterval = 30
     private var isConnectionActive: Bool = false
 
-    // Pending message callbacks
-    private var pendingMessageCompletions: [String: (Result<String, Error>) -> Void] = [:]
-    private let messageCompletionLock = NSLock()
-    private var pendingReplyKeys = Set<String>()
-    private var replyAliasMap: [String: String] = [:]
+    private var transcript = ClawbotTranscript()
     private var isTtsSpeaking = false
-    private let connectStateLock = NSLock()
-    private var isConnectInFlight = false
+    private var reconnectTask: Task<Void, Never>?
+    private var speechTask: Task<Void, Never>?
+    private var socketRevision = UUID()
+    private var pairingAttempt = UUID()
 
     // Event handlers storage
     private var eventHandlers: [String: [(Any) -> Void]] = [:]
@@ -931,6 +667,13 @@ final class ClawbotChannelService: ObservableObject, ClawbotChannelServiceProtoc
     @Published var ttsLanguage: TTSLanguage = .chinese
 
     // MARK: - Protocol Publishers
+
+    private var channelRevision = UUID()
+    private var roomSession = ClawbotRoomSession()
+
+    var studyRoomStatePublisher: AnyPublisher<StudyRoomState?, Never> {
+        $currentStudyRoomState.eraseToAnyPublisher()
+    }
 
     var connectionStatePublisher: AnyPublisher<ClawbotConnectionState, Never> {
         $connectionState.eraseToAnyPublisher()
@@ -1005,70 +748,75 @@ final class ClawbotChannelService: ObservableObject, ClawbotChannelServiceProtoc
 
     // MARK: - Public Methods
 
+    @MainActor
     func connect() async throws {
-        guard beginConnectIfNeeded() else {
-            NSLog("[TRIX-UI] service connect skipped state=%{public}@ active=%{public}@",
-                  describeConnectionState(connectionState),
-                  String(isConnectionActive))
-            return
-        }
-        defer { endConnectAttempt() }
-
-        guard let resolvedUserId = await resolveChannelUserId() else {
+        let revision = channelRevision
+        guard let resolved = await resolveChannelUserId() else {
+            if revision == channelRevision {
+                stopChannel()
+                messages = []
+                transcript = ClawbotTranscript()
+                lastMessage = nil
+            }
             throw ClawbotError.userNotLoggedIn
         }
-
-        self.userId = resolvedUserId
-
-        if let pairedAppUserId, !pairedAppUserId.isEmpty, pairedAppUserId != resolvedUserId {
-            conversationId = nil
-            clientToken = nil
-            websocketUrl = nil
-            serverUrl = nil
-            accountId = "default"
-            await MainActor.run {
-                self.isPaired = false
-                self.messages.removeAll()
-                self.lastMessage = nil
-            }
-            clearPersistedPairingState()
+        guard revision == channelRevision else { throw CancellationError() }
+        if let previous = pairedAppUserId ?? userId, !previous.isEmpty, previous != resolved {
+            forgetPairing()
         }
-
-        await MainActor.run {
-            connectionState = .connecting
+        userId = resolved
+        switch connectionState {
+        case .connected where isConnectionActive, .connecting, .reconnecting: return
+        default: break
         }
-
-        // 如果已经有配对信息，直接连接 WebSocket
-        if let convId = conversationId, let token = clientToken, let wsUrl = websocketUrl {
-            await refreshConversationHistory(conversationId: convId, clientToken: token)
-            await connectWebSocket(wsUrl: wsUrl, conversationId: convId, token: token)
+        connectionState = .connecting
+        if let conversationId, let clientToken, let websocketUrl {
+            openSocket(wsUrl: websocketUrl, conversationId: conversationId, token: clientToken)
         } else {
-            let restored = await restorePairingSessionIfNeeded(for: resolvedUserId)
-            if !restored {
-                await MainActor.run {
-                    connectionState = .disconnected
-                }
-            }
+            await restorePairingSessionIfNeeded(for: resolved)
         }
     }
 
     func disconnect() {
+        if Thread.isMainThread { stopChannel() }
+        else { DispatchQueue.main.async { self.stopChannel() } }
+    }
+
+    private func stopChannel() {
+        channelRevision = UUID()
+        socketRevision = UUID()
+        pairingAttempt = UUID()
+        reconnectTask?.cancel()
+        speechTask?.cancel()
         stopHeartbeat()
         wsClient.disconnect()
+        reconnectAttempts = 0
+        connectionState = .disconnected
+        botConnectionState = .unknown
+        isBotOnline = false
+        isConnectionActive = false
+        pendingMessages.removeAll()
+        transcript.resetPending()
+        roomSession = ClawbotRoomSession()
+        currentStudyRoomState = nil
+        setBotBehaviorState(.idle)
+    }
 
-        DispatchQueue.main.async {
-            self.connectionState = .disconnected
-            self.setBotBehaviorState(.idle)
-            self.botConnectionState = .unknown
-            self.isBotOnline = false
-            self.isConnectionActive = false
-            self.pendingMessages.removeAll()
-            self.pendingReplyKeys.removeAll()
-            self.replyAliasMap.removeAll()
-            self.messageCompletionLock.lock()
-            self.pendingMessageCompletions.removeAll()
-            self.messageCompletionLock.unlock()
-        }
+    private func forgetPairing() {
+        stopChannel()
+        clearPersistedPairingState()
+        conversationId = nil
+        clientToken = nil
+        websocketUrl = nil
+        serverUrl = nil
+        accountId = nil
+        userId = nil
+        pairedAppUserId = nil
+        httpClient.overrideBaseURL = nil
+        isPaired = false
+        transcript = ClawbotTranscript()
+        messages = []
+        lastMessage = nil
     }
 
     // MARK: - Pairing
@@ -1107,39 +855,9 @@ final class ClawbotChannelService: ObservableObject, ClawbotChannelServiceProtoc
     }
 
     func pairWithCode(_ code: String) async throws -> Bool {
-        let resolvedUserId: String
-        if let existing = userId {
-            resolvedUserId = existing
-        } else if let resolved = await resolveChannelUserId() {
-            resolvedUserId = resolved
-        } else {
-            throw ClawbotError.userNotLoggedIn
-        }
-
-        let normalizedCode = code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        guard normalizedCode.count == 6 else {
-            throw ClawbotError.invalidResponse
-        }
-
-        let clientIdValue = deviceId ?? "ios_\(resolvedUserId.prefix(8))_\(Date().timeIntervalSince1970)"
-
-        return try await withCheckedThrowingContinuation { continuation in
-            httpClient.claimPairing(
-                code: normalizedCode,
-                clientId: clientIdValue,
-                deviceName: deviceName,
-                accountId: nil,
-                secret: nil
-            ) { [weak self] result in
-                switch result {
-                case .success(let response):
-                    self?.handlePairingSuccess(response)
-                    continuation.resume(returning: true)
-                case .failure(let error):
-                    continuation.resume(throwing: ClawbotError.messageFailed(error.localizedDescription))
-                }
-            }
-        }
+        let normalized = code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard normalized.count == 6 else { throw ClawbotError.invalidResponse }
+        return try await claim(normalized, account: nil, secret: nil, server: nil)
     }
 
     /// 解析二维码/链接数据
@@ -1211,72 +929,42 @@ final class ClawbotChannelService: ObservableObject, ClawbotChannelServiceProtoc
     }
 
     func pairWithQR(_ qrData: String) async throws -> Bool {
-        // 解析二维码内容
-        guard let parsed = parseQRData(qrData) else {
-            throw ClawbotError.invalidResponse
-        }
+        guard let parsed = parseQRData(qrData) else { throw ClawbotError.invalidResponse }
+        return try await claim(parsed.code, account: parsed.accountId, secret: parsed.secret, server: parsed.serverUrl)
+    }
 
-        let resolvedUserId: String
-        if let existing = userId {
-            resolvedUserId = existing
-        } else if let resolved = await resolveChannelUserId() {
-            resolvedUserId = resolved
-        } else {
-            throw ClawbotError.userNotLoggedIn
-        }
-
-        let clientIdValue = deviceId ?? "ios_\(resolvedUserId.prefix(8))_\(Int(Date().timeIntervalSince1970))"
-
-        // 如果二维码包含服务器地址，更新 baseURL
-        let previousOverrideBaseURL = httpClient.overrideBaseURL
-        if let serverUrl = parsed.serverUrl {
-            let normalizedServerURL = normalizeBaseURL(serverUrl)
-            httpClient.overrideBaseURL = normalizedServerURL
-            await MainActor.run {
-                self.serverUrl = normalizedServerURL
+    @MainActor
+    private func claim(_ code: String, account: String?, secret: String?, server: String?) async throws -> Bool {
+        let attempt = UUID()
+        pairingAttempt = attempt
+        guard let resolved = await resolveChannelUserId() else { throw ClawbotError.userNotLoggedIn }
+        guard pairingAttempt == attempt else { throw CancellationError() }
+        // A failed scan must leave the old channel's HTTP base URL untouched.
+        let client = ChannelHTTPClient()
+        client.overrideBaseURL = server.map(normalizeBaseURL) ?? httpClient.overrideBaseURL
+        let id = deviceId ?? getOrCreateDeviceId()
+        let response: PairingClaimResponse = try await withCheckedThrowingContinuation { continuation in
+            client.claimPairing(code: code, clientId: id, deviceName: deviceName, accountId: account, secret: secret) {
+                continuation.resume(with: $0)
             }
         }
-
-        return try await withCheckedThrowingContinuation { continuation in
-            httpClient.claimPairing(
-                code: parsed.code,
-                clientId: clientIdValue,
-                deviceName: deviceName,
-                accountId: parsed.accountId,
-                secret: parsed.secret
-            ) { [weak self] result in
-                switch result {
-                case .success(let response):
-                    self?.handlePairingSuccess(response)
-                    continuation.resume(returning: true)
-                case .failure(let error):
-                    self?.httpClient.overrideBaseURL = previousOverrideBaseURL
-                    continuation.resume(throwing: ClawbotError.messageFailed(error.localizedDescription))
-                }
-            }
-        }
+        guard await resolveChannelUserId() == resolved, pairingAttempt == attempt else { throw CancellationError() }
+        deviceId = response.pairing?.pairedClientId ?? id
+        applyPairing(response, user: resolved, fallbackServer: client.overrideBaseURL)
+        return true
     }
 
     func unpair() {
-        guard let deviceId = deviceId, let token = clientToken else { return }
+        if Thread.isMainThread { removePairing() }
+        else { DispatchQueue.main.async { self.removePairing() } }
+    }
 
-        httpClient.unpair(clientId: deviceId, clientToken: token) { _ in }
-
-        DispatchQueue.main.async {
-            self.isPaired = false
-            self.messages.removeAll()
-            self.lastMessage = nil
-            self.clearPersistedPairingState()
-            self.conversationId = nil
-            self.clientToken = nil
-            self.websocketUrl = nil
-            self.serverUrl = nil
-            self.accountId = nil
-            self.pairedAppUserId = nil
-            self.httpClient.overrideBaseURL = nil
-            self.deviceId = nil
-            self.setBotBehaviorState(.idle)
+    private func removePairing() {
+        if let deviceId, let clientToken {
+            httpClient.unpair(clientId: deviceId, clientToken: clientToken) { _ in }
         }
+        forgetPairing()
+        deviceId = nil
     }
 
     // MARK: - Messages
@@ -1289,76 +977,10 @@ final class ClawbotChannelService: ObservableObject, ClawbotChannelServiceProtoc
         mediaData: Data? = nil,
         mediaFileName: String? = nil
     ) async throws {
-        guard let conversationId = conversationId, let clientToken = clientToken else {
-            NSLog("[TRIX-UI] service send blocked not paired textLength=%{public}d", content.count)
-            throw ClawbotError.notPaired
-        }
-
-        let localMessageId = generateMessageId()
-        NSLog("[TRIX-UI] service send begin conv=%{public}@ localId=%{public}@ textLength=%{public}d",
-              conversationId,
-              localMessageId,
-              content.count)
-        let uploadedAttachmentIds = try await uploadAttachmentIdsIfNeeded(
-            mediaData: mediaData,
-            mediaMimeType: mediaMimeType,
-            mediaFileName: mediaFileName,
-            conversationId: conversationId,
-            clientToken: clientToken
-        )
-
-        await MainActor.run {
-            self.pendingMessages[localMessageId] = .pending
-            self.registerPendingReplyKey(localMessageId)
-            self.syncBotBehaviorState()
-        }
-
-        return try await withCheckedThrowingContinuation { continuation in
-            httpClient.sendMessage(
-                conversationId: conversationId,
-                clientToken: clientToken,
-                text: content,
-                uploadedAttachmentIds: uploadedAttachmentIds,
-                localId: localMessageId
-            ) { [weak self] result in
-                switch result {
-                case .success(let response):
-                    NSLog("[TRIX-UI] service send http ok localId=%{public}@ serverId=%{public}@",
-                          localMessageId,
-                          response.messageId ?? "")
-                    DispatchQueue.main.async {
-                        self?.pendingMessages[localMessageId] = .sent
-                        if let serverMessageId = response.messageId {
-                            self?.attachPendingReplyAlias(alias: serverMessageId, canonicalKey: localMessageId)
-                        }
-                        self?.upsertMessage(
-                            ClawbotMessage(
-                                id: response.messageId ?? localMessageId,
-                                content: content,
-                                contentType: uploadedAttachmentIds.isEmpty ? .text : contentType,
-                                mediaUrl: mediaUrl,
-                                mediaMimeType: mediaMimeType,
-                                timestamp: Date(),
-                                sender: .user
-                            )
-                        )
-                    }
-                    continuation.resume()
-                case .failure(let error):
-                    NSLog("[TRIX-UI] service send http failed localId=%{public}@ error=%{public}@",
-                          localMessageId,
-                          error.localizedDescription)
-                    DispatchQueue.main.async {
-                        self?.pendingMessages[localMessageId] = .failed
-                        self?.clearPendingReplyKey(localMessageId)
-                        self?.syncBotBehaviorState()
-                    }
-                    continuation.resume(throwing: ClawbotError.messageFailed(error.localizedDescription))
-                }
-            }
-        }
+        _ = try await transmit(content, contentType, mediaUrl, mediaMimeType, mediaData, mediaFileName)
     }
 
+    @MainActor
     func sendMessageWithCallback(
         _ content: String,
         contentType: ClawbotMessageContentType = .text,
@@ -1368,220 +990,192 @@ final class ClawbotChannelService: ObservableObject, ClawbotChannelServiceProtoc
         mediaFileName: String? = nil,
         completion: @escaping (Result<String, Error>) -> Void
     ) async throws {
-        guard let conversationId = conversationId, let clientToken = clientToken else {
-            completion(.failure(ClawbotError.notPaired))
-            throw ClawbotError.notPaired
+        do {
+            let id = try await transmit(content, contentType, mediaUrl, mediaMimeType, mediaData, mediaFileName)
+            completion(.success(id))
+        } catch {
+            completion(.failure(error))
+            throw error
         }
+    }
 
-        let localMessageId = generateMessageId()
-        let uploadedAttachmentIds = try await uploadAttachmentIdsIfNeeded(
-            mediaData: mediaData,
-            mediaMimeType: mediaMimeType,
-            mediaFileName: mediaFileName,
-            conversationId: conversationId,
-            clientToken: clientToken
+    @MainActor
+    private func transmit(_ content: String, _ type: ClawbotMessageContentType, _ mediaURL: String?,
+                          _ mime: String?, _ data: Data?, _ name: String?) async throws -> String {
+        let revision = channelRevision
+        guard let conversationId, let clientToken else { throw ClawbotError.notPaired }
+        guard let resolved = await resolveChannelUserId(), resolved == (pairedAppUserId ?? userId),
+              revision == channelRevision else { throw ClawbotError.notPaired }
+        let uploads = try await uploadAttachmentIdsIfNeeded(
+            mediaData: data, mediaMimeType: mime, mediaFileName: name,
+            conversationId: conversationId, clientToken: clientToken
         )
-
-        await MainActor.run {
-            self.pendingMessages[localMessageId] = .pending
-            self.registerPendingReplyKey(localMessageId)
+        try Task.checkCancellation()
+        guard revision == channelRevision else { throw CancellationError() }
+        let local = generateMessageId()
+        // Retain a short status history. A missing bot reply must not leave
+        // the whole interface in the thinking state indefinitely.
+        let generation = channelRevision
+        DispatchQueue.main.asyncAfter(deadline: .now() + 120) { [weak self] in
+            guard let self, self.channelRevision == generation else { return }
+            self.pendingMessages.removeValue(forKey: local)
+            self.transcript.cancel(local)
             self.syncBotBehaviorState()
         }
-
-        pendingMessageCompletions[localMessageId] = completion
-
-        httpClient.sendMessage(
-            conversationId: conversationId,
-            clientToken: clientToken,
-            text: content,
-            uploadedAttachmentIds: uploadedAttachmentIds,
-            localId: localMessageId
-        ) { [weak self] result in
-            switch result {
-                case .success(let response):
-                DispatchQueue.main.async {
-                    self?.pendingMessages[localMessageId] = .sent
-                    self?.upsertMessage(
-                        ClawbotMessage(
-                            id: response.messageId ?? localMessageId,
-                            content: content,
-                            contentType: uploadedAttachmentIds.isEmpty ? .text : contentType,
-                            mediaUrl: mediaUrl,
-                            mediaMimeType: mediaMimeType,
-                            timestamp: Date(),
-                            sender: .user
-                        )
-                    )
-                    if let msgId = response.messageId {
-                        self?.attachPendingReplyAlias(alias: msgId, canonicalKey: localMessageId)
-                        self?.pendingMessageCompletions.removeValue(forKey: localMessageId)?(.success(msgId))
-                    } else {
-                        self?.pendingMessageCompletions.removeValue(forKey: localMessageId)?(.success(localMessageId))
-                    }
-                }
-            case .failure(let error):
-                DispatchQueue.main.async {
-                    self?.pendingMessages[localMessageId] = .failed
-                    self?.clearPendingReplyKey(localMessageId)
-                    self?.syncBotBehaviorState()
-                    self?.pendingMessageCompletions.removeValue(forKey: localMessageId)?(.failure(ClawbotError.messageFailed(error.localizedDescription)))
+        pendingMessages[local] = .pending
+        transcript.begin(local)
+        syncBotBehaviorState()
+        do {
+            let response: MessageResponse = try await withCheckedThrowingContinuation { continuation in
+                httpClient.sendMessage(conversationId: conversationId, clientToken: clientToken,
+                                       text: content, uploadedAttachmentIds: uploads, localId: local) {
+                    continuation.resume(with: $0)
                 }
             }
+            guard revision == channelRevision else { throw CancellationError() }
+            let id = response.messageId ?? local
+            pendingMessages[local] = .sent
+            transcript.acknowledge(localID: local, placeholder: ClawbotMessage(
+                id: id, content: content, contentType: uploads.isEmpty ? .text : type,
+                mediaUrl: mediaURL, mediaMimeType: mime, timestamp: Date(), sender: .user
+            ))
+            messages = transcript.messages
+            syncBotBehaviorState()
+            return id
+        } catch {
+            guard revision == channelRevision else { throw CancellationError() }
+            pendingMessages[local] = .failed
+            transcript.cancel(local)
+            syncBotBehaviorState()
+            throw error
         }
     }
 
     // MARK: - Study Room (HTTP API)
 
-    func createStudyRoom(displayName: String, avatarUrl: String? = nil, maxMembers: Int? = nil) async throws -> StudyRoomState {
-        let resolvedUserId: String
-        if let existing = userId {
-            resolvedUserId = existing
-        } else if let resolved = await resolveChannelUserId() {
-            resolvedUserId = resolved
-        } else {
-            throw ClawbotError.userNotLoggedIn
+    @MainActor
+    private func roomAPI() async throws -> ClawbotRoomAPI {
+        let revision = channelRevision
+        guard let id = await resolveChannelUserId() else { throw ClawbotError.userNotLoggedIn }
+        guard channelRevision == revision, let conversationId, let clientToken,
+              pairedAppUserId == id || (pairedAppUserId == nil && userId == id) else {
+            throw ClawbotError.notPaired
         }
+        return httpClient.studyRooms(userID: id, conversationID: conversationId, clientToken: clientToken)
+    }
 
-        return try await withCheckedThrowingContinuation { continuation in
-            httpClient.createStudyRoom(userId: resolvedUserId, displayName: displayName, avatarUrl: avatarUrl, maxMembers: maxMembers) { [weak self] result in
-                switch result {
-                case .success(let response):
-                    if let room = response.room {
-                        self?.currentStudyRoomState = room
-                        continuation.resume(returning: room)
-                    } else {
-                        continuation.resume(throwing: ClawbotError.messageFailed(response.error ?? "Failed to create room"))
-                    }
-                case .failure(let error):
-                    continuation.resume(throwing: error)
-                }
-            }
+    @MainActor
+    func listStudyRooms() async throws -> [StudyRoomState] {
+        let revision = channelRevision
+        let rooms = try await roomAPI().list()
+        guard revision == channelRevision else { throw CancellationError() }
+        return rooms
+    }
+
+    @MainActor
+    func getStudyRoom(roomCode: String) async throws -> StudyRoomState {
+        let revision = channelRevision
+        let room = try await roomAPI().fetch(roomCode)
+        guard revision == channelRevision else { throw CancellationError() }
+        if let live = currentStudyRoomState, live.roomCode == room.roomCode, live.version > room.version {
+            return live
         }
+        return room
+    }
+
+    func createStudyRoom(displayName: String, avatarUrl: String? = nil, maxMembers: Int? = nil) async throws -> StudyRoomState {
+        try await enterRoom(nil, displayName: displayName, avatarUrl: avatarUrl, maxMembers: maxMembers)
     }
 
     func joinStudyRoom(roomCode: String, displayName: String, avatarUrl: String? = nil) async throws -> StudyRoomState {
-        let resolvedUserId: String
-        if let existing = userId {
-            resolvedUserId = existing
-        } else if let resolved = await resolveChannelUserId() {
-            resolvedUserId = resolved
-        } else {
-            throw ClawbotError.userNotLoggedIn
-        }
-
-        return try await withCheckedThrowingContinuation { continuation in
-            httpClient.joinStudyRoom(roomCode: roomCode, userId: resolvedUserId, displayName: displayName, avatarUrl: avatarUrl) { [weak self] result in
-                switch result {
-                case .success(let response):
-                    if let room = response.room {
-                        self?.currentStudyRoomState = room
-                        continuation.resume(returning: room)
-                    } else {
-                        continuation.resume(throwing: ClawbotError.messageFailed(response.error ?? "Failed to join room"))
-                    }
-                case .failure(let error):
-                    continuation.resume(throwing: error)
-                }
-            }
-        }
+        guard let code = StudyRoomCode.normalized(roomCode) else { throw ClawbotError.invalidResponse }
+        return try await enterRoom(code, displayName: displayName, avatarUrl: avatarUrl, maxMembers: nil)
     }
 
+    @MainActor
+    private func enterRoom(_ code: String?, displayName: String, avatarUrl: String?, maxMembers: Int?) async throws -> StudyRoomState {
+        let api = try await roomAPI()
+        let ticket = roomSession.beginEntry(code: code)
+        defer {
+            roomSession.cancelEntry(ticket)
+            if ticket == roomSession.revision { currentStudyRoomState = roomSession.current }
+        }
+        let room = try await api.enter(code: code, displayName: displayName, avatarUrl: avatarUrl, maxMembers: maxMembers)
+        return try roomSession.completeEntry(ticket, room: room, userID: api.userID)
+    }
+
+    @MainActor
     func leaveStudyRoom(roomCode: String?) async throws {
-        let resolvedUserId: String
-        if let existing = userId {
-            resolvedUserId = existing
-        } else if let resolved = await resolveChannelUserId() {
-            resolvedUserId = resolved
-        } else {
-            throw ClawbotError.userNotLoggedIn
+        let api = try await roomAPI()
+        guard let code = StudyRoomCode.normalized(roomCode ?? currentStudyRoomState?.roomCode ?? "") else {
+            throw ClawbotError.invalidResponse
         }
-
-        let targetRoomCode = roomCode ?? currentStudyRoomState?.roomCode ?? ""
-
-        return try await withCheckedThrowingContinuation { continuation in
-            httpClient.leaveStudyRoom(roomCode: targetRoomCode, userId: resolvedUserId) { [weak self] result in
-                switch result {
-                case .success:
-                    self?.currentStudyRoomState = nil
-                    continuation.resume()
-                case .failure(let error):
-                    continuation.resume(throwing: error)
-                }
-            }
-        }
+        let ticket = roomSession.revision
+        try await api.leave(code)
+        guard roomSession.revision == ticket else { throw CancellationError() }
+        roomSession.leave(code, ticket: ticket)
+        currentStudyRoomState = roomSession.current
     }
 
     func hostActionStudyRoom(roomCode: String, action: StudyRoomHostAction) async throws -> StudyRoomState {
-        let resolvedUserId: String
-        if let existing = userId {
-            resolvedUserId = existing
-        } else if let resolved = await resolveChannelUserId() {
-            resolvedUserId = resolved
-        } else {
-            throw ClawbotError.userNotLoggedIn
-        }
+        try await hostActionStudyRoom(roomCode: roomCode, action: action, durationMinutes: nil)
+    }
 
-        return try await withCheckedThrowingContinuation { continuation in
-            httpClient.hostActionStudyRoom(roomCode: roomCode, userId: resolvedUserId, action: action.rawValue) { [weak self] result in
-                switch result {
-                case .success(let response):
-                    if let room = response.room {
-                        self?.currentStudyRoomState = room
-                        continuation.resume(returning: room)
-                    } else {
-                        continuation.resume(throwing: ClawbotError.messageFailed(response.error ?? "Failed to perform action"))
-                    }
-                case .failure(let error):
-                    continuation.resume(throwing: error)
-                }
-            }
+    @MainActor
+    func hostActionStudyRoom(roomCode: String, action: StudyRoomHostAction, durationMinutes: Int?) async throws -> StudyRoomState {
+        let api = try await roomAPI()
+        guard let code = StudyRoomCode.normalized(roomCode), code == currentStudyRoomState?.roomCode else {
+            throw ClawbotError.notConnected
         }
+        let ticket = roomSession.revision
+        let room = try await api.act(code, action: action, durationMinutes: durationMinutes)
+        let updated = try roomSession.completeAction(room, ticket: ticket, userID: api.userID)
+        currentStudyRoomState = updated
+        return updated
     }
 
     // MARK: - Private Methods
 
-    /// 处理配对成功
-    private func handlePairingSuccess(_ response: PairingClaimResponse) {
-        self.accountId = response.accountId ?? "default"
-        self.conversationId = response.conversationId
-        self.clientToken = response.clientToken
-        self.websocketUrl = response.resolvedWebSocketURL
-        self.serverUrl = response.serverUrl
-        self.pairedAppUserId = userId
-        self.httpClient.overrideBaseURL = response.serverUrl
-
-        DispatchQueue.main.async {
-            self.isPaired = true
-            self.deviceId = response.pairing?.pairedClientId ?? self.deviceId
-            self.isBotOnline = response.agentOnline ?? false
-            self.botConnectionState = response.agentOnline == true ? .online : .offline
-            self.persistPairingState()
+    private func applyPairing(_ response: PairingClaimResponse, user: String, fallbackServer: String?) {
+        stopChannel()
+        if conversationId != response.conversationId || pairedAppUserId != user {
+            transcript = ClawbotTranscript()
+            messages = []
+            lastMessage = nil
         }
-
-        // 连接 WebSocket
-        Task {
-            let wsUrl = response.resolvedWebSocketURL.isEmpty ? self.wsURL : response.resolvedWebSocketURL
-            await self.refreshConversationHistory(conversationId: response.conversationId, clientToken: response.clientToken)
-            await self.connectWebSocket(wsUrl: wsUrl, conversationId: response.conversationId, token: response.clientToken)
-        }
+        userId = user
+        accountId = response.accountId ?? "default"
+        conversationId = response.conversationId
+        clientToken = response.clientToken
+        serverUrl = response.serverUrl ?? fallbackServer
+        websocketUrl = response.resolvedWebSocketURL.isEmpty ? fallbackSocketURL : response.resolvedWebSocketURL
+        pairedAppUserId = user
+        httpClient.overrideBaseURL = serverUrl
+        isPaired = true
+        deviceId = response.pairing?.pairedClientId ?? deviceId
+        isBotOnline = response.agentOnline ?? false
+        botConnectionState = isBotOnline ? .online : .offline
+        persistPairingState()
+        openSocket(wsUrl: websocketUrl ?? wsURL, conversationId: response.conversationId, token: response.clientToken)
     }
 
-    /// 连接 WebSocket
-    private func connectWebSocket(wsUrl: String, conversationId: String, token: String) async {
-        await MainActor.run {
-            connectionState = .connecting
+    private var fallbackSocketURL: String {
+        guard let serverUrl, var components = URLComponents(string: serverUrl) else { return wsURL }
+        switch components.scheme {
+        case "https": components.scheme = "wss"
+        case "http": components.scheme = "ws"
+        default: return wsURL
         }
+        return components.string ?? wsURL
+    }
 
-        // 构建 WebSocket URL with auth params
-        let wsFullUrl = buildWebSocketURL(base: wsUrl, conversationId: conversationId)
-
-        guard let url = URL(string: wsFullUrl) else {
-            await MainActor.run {
-                connectionState = .error("Invalid WebSocket URL")
-            }
+    private func openSocket(wsUrl: String, conversationId: String, token: String) {
+        guard let url = URL(string: buildWebSocketURL(base: wsUrl, conversationId: conversationId)) else {
+            connectionState = .error("Invalid WebSocket URL")
             return
         }
-
+        socketRevision = UUID()
+        connectionState = .connecting
         wsClient.connect(to: url, protocols: buildWebSocketProtocols(token: token))
     }
 
@@ -1636,34 +1230,31 @@ final class ClawbotChannelService: ObservableObject, ClawbotChannelServiceProtoc
     private func handleWebSocketEvent(_ event: NativeWebSocketClient.Event) {
         switch event {
         case .connected:
-            DispatchQueue.main.async {
-                self.connectionState = .connected
-                self.reconnectAttempts = 0
-                self.botConnectionState = .connecting
-                self.isConnectionActive = true
-                self.startHeartbeat()
+            connectionState = .connected
+            reconnectAttempts = 0
+            botConnectionState = .connecting
+            startHeartbeat()
+            refreshConversationHistory()
+        case .disconnected:
+            socketRevision = UUID()
+            stopHeartbeat()
+            isConnectionActive = false
+            isBotOnline = false
+            botConnectionState = .offline
+            guard reconnectAttempts < maxReconnectAttempts else {
+                connectionState = .disconnected
+                return
             }
-
-        case .disconnected(let error):
-            DispatchQueue.main.async {
-                self.connectionState = .disconnected
-                self.stopHeartbeat()
-                self.isConnectionActive = false
-
-                if let error = error {
-                    SecureLogger.shared.error("[ClawbotChannel] WebSocket disconnected: \(error.localizedDescription)")
-                }
+            reconnectAttempts += 1
+            connectionState = .reconnecting(attempt: reconnectAttempts)
+            let revision = socketRevision
+            reconnectTask?.cancel()
+            reconnectTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard let self, !Task.isCancelled, self.socketRevision == revision,
+                      let url = self.websocketUrl, let id = self.conversationId, let token = self.clientToken else { return }
+                self.openSocket(wsUrl: url, conversationId: id, token: token)
             }
-
-            // 尝试重连
-            if reconnectAttempts < maxReconnectAttempts {
-                reconnectAttempts += 1
-                DispatchQueue.main.async {
-                    self.connectionState = .reconnecting(attempt: self.reconnectAttempts)
-                }
-                attemptReconnect()
-            }
-
         case .message(let data):
             handleMessageData(data)
         }
@@ -1705,102 +1296,30 @@ final class ClawbotChannelService: ObservableObject, ClawbotChannelServiceProtoc
 
     /// 处理 connected 事件
     private func handleConnectedEvent(_ payload: [String: Any]) {
-        let agentOnline = payload["agentOnline"] as? Bool ?? false
-        let role = payload["role"] as? String ?? "user"
-
-        SecureLogger.shared.info("[ClawbotChannel] Connected as \(role), agent online: \(agentOnline)")
-
-        DispatchQueue.main.async {
-            self.isBotOnline = agentOnline
-            self.botConnectionState = agentOnline ? .online : .offline
-        }
+        guard let online = payload["agentOnline"] as? Bool else { return }
+        isBotOnline = online
+        botConnectionState = online ? .online : .offline
     }
 
-    /// 处理 agent.status 事件
     private func handleAgentStatusEvent(_ payload: [String: Any]) {
-        let isOnline = payload["online"] as? Bool ?? false
-
-        DispatchQueue.main.async {
-            self.isBotOnline = isOnline
-            self.botConnectionState = isOnline ? .online : .offline
-        }
-
-        SecureLogger.shared.info("[ClawbotChannel] Agent status: \(isOnline ? "online" : "offline")")
+        guard let online = payload["online"] as? Bool else { return }
+        isBotOnline = online
+        botConnectionState = online ? .online : .offline
     }
 
-    /// 处理 message.created 事件
     private func handleMessageCreatedEvent(_ payload: [String: Any]) {
-        let messagePayload = payload["message"] as? [String: Any] ?? payload
-        let messageId = messagePayload["id"] as? String ?? generateMessageId()
-        let content = messagePayload["text"] as? String ?? messagePayload["content"] as? String ?? ""
-        let direction = (messagePayload["direction"] as? String)?.lowercased()
-        let senderRaw = messagePayload["sender"] as? String ?? messagePayload["senderId"] as? String ?? ""
-        let replyToMessageId = messagePayload["replyToMessageId"] as? String
-        let timestampMs = messagePayload["createdAt"] as? Int ?? messagePayload["timestamp"] as? Int
-        let timestamp = timestampMs.map { Date(timeIntervalSince1970: TimeInterval($0) / 1000) } ?? Date()
-
-        // 判断发送者 - 来自 agent/bot 的消息
-        let isFromBot = direction == "outbound" ||
-                       senderRaw.lowercased() == "agent" ||
-                       senderRaw.lowercased() == "bot" ||
-                       senderRaw.lowercased().hasPrefix("openclaw:") ||
-                       senderRaw != (userId ?? "")
-
-#if DEBUG
-        SecureLogger.shared.debug("[TRIX-UI] ws message.created fromBot=\(isFromBot) textLength=\(content.count)")
-#endif
-
-        if !isFromBot {
-            // 忽略自己发送的消息
-#if DEBUG
-            SecureLogger.shared.debug("[TRIX-UI] ws ignored self-authored message")
-#endif
-            return
-        }
-
-        let attachments = messagePayload["attachments"] as? [[String: Any]] ?? []
-        let firstAttachment = attachments.first
-
-        let message = ClawbotMessage(
-            id: messageId,
-            content: content,
-            contentType: attachments.isEmpty ? .text : .mixed,
-            mediaUrl: firstAttachment?["publicUrl"] as? String ?? firstAttachment?["url"] as? String ?? messagePayload["mediaUrl"] as? String,
-            mediaMimeType: firstAttachment?["mimeType"] as? String ?? messagePayload["mediaMimeType"] as? String,
-            timestamp: timestamp,
-            sender: .bot
-        )
-
-        DispatchQueue.main.async {
-            self.clearPendingReplyKey(replyToMessageId)
-            self.upsertMessage(message)
-            self.lastMessage = message
-            self.syncBotBehaviorState()
-            NSLog("[TRIX-UI] ws accepted bot message id=%{public}@ replyTo=%{public}@",
-                  messageId,
-                  replyToMessageId ?? "")
-        }
-
-        if ttsEnabled && !content.isEmpty {
-            DispatchQueue.main.async {
-                Task {
-                    await self.speakBotMessage(content)
-                }
-            }
-        }
-    }
-
-    /// 尝试重连
-    private func attemptReconnect() {
-        guard let convId = conversationId, let token = clientToken, let wsUrl = websocketUrl else {
-            return
-        }
-
-        DispatchQueue.global().asyncAfter(deadline: .now() + 2.0) { [weak self] in
-            let wsFullUrl = self?.buildWebSocketURL(base: wsUrl, conversationId: convId) ?? ""
-            if let url = URL(string: wsFullUrl) {
-                self?.wsClient.connect(to: url, protocols: self?.buildWebSocketProtocols(token: token) ?? [])
-            }
+        guard let conversationId else { return }
+        let reply = transcript.receive(payload, conversationID: conversationId, deviceID: deviceId)
+        messages = transcript.messages
+        syncBotBehaviorState()
+        guard let reply else { return }
+        lastMessage = reply
+        guard ttsEnabled, !reply.content.isEmpty else { return }
+        let revision = channelRevision
+        speechTask?.cancel()
+        speechTask = Task { @MainActor [weak self] in
+            guard let self, self.channelRevision == revision, !Task.isCancelled else { return }
+            await self.speakBotMessage(reply.content)
         }
     }
 
@@ -1821,36 +1340,12 @@ final class ClawbotChannelService: ObservableObject, ClawbotChannelServiceProtoc
             return
         }
 
-        if !pendingReplyKeys.isEmpty {
+        if !transcript.pending.isEmpty {
             setBotBehaviorState(.thinking)
             return
         }
 
         setBotBehaviorState(.idle)
-    }
-
-    private func registerPendingReplyKey(_ canonicalKey: String) {
-        pendingReplyKeys.insert(canonicalKey)
-        replyAliasMap[canonicalKey] = canonicalKey
-    }
-
-    private func attachPendingReplyAlias(alias: String?, canonicalKey: String) {
-        guard let alias, !alias.isEmpty else {
-            return
-        }
-        replyAliasMap[alias] = canonicalKey
-    }
-
-    private func clearPendingReplyKey(_ alias: String?) {
-        guard let alias, !alias.isEmpty else {
-            return
-        }
-
-        let canonicalKey = replyAliasMap[alias] ?? alias
-        pendingReplyKeys.remove(canonicalKey)
-        replyAliasMap = replyAliasMap.filter { key, value in
-            key != canonicalKey && value != canonicalKey
-        }
     }
 
     private func uploadAttachmentIdsIfNeeded(
@@ -1889,29 +1384,22 @@ final class ClawbotChannelService: ObservableObject, ClawbotChannelServiceProtoc
         }
     }
 
-    private func restorePairingSessionIfNeeded(for userId: String) async -> Bool {
-        let clientIdValue = deviceId ?? getOrCreateDeviceId()
-        let resolvedAccountId = accountId ?? "default"
-
-        return await withCheckedContinuation { continuation in
-            httpClient.restorePairingSession(
-                accountId: resolvedAccountId,
-                clientId: clientIdValue,
-                deviceName: deviceName
-            ) { [weak self] result in
-                switch result {
-                case .success(let response):
-                    guard let self else {
-                        continuation.resume(returning: false)
-                        return
-                    }
-                    self.userId = userId
-                    self.handlePairingSuccess(response)
-                    continuation.resume(returning: true)
-                case .failure:
-                    continuation.resume(returning: false)
-                }
+    @MainActor
+    private func restorePairingSessionIfNeeded(for userID: String) async {
+        let attempt = UUID()
+        pairingAttempt = attempt
+        let result: Result<PairingClaimResponse, Error> = await withCheckedContinuation { continuation in
+            httpClient.restorePairingSession(accountId: accountId ?? "default",
+                clientId: deviceId ?? getOrCreateDeviceId(), deviceName: deviceName) {
+                continuation.resume(returning: $0)
             }
+        }
+        guard await resolveChannelUserId() == userID, pairingAttempt == attempt else { return }
+        switch result {
+        case .success(let response):
+            applyPairing(response, user: userID, fallbackServer: serverUrl)
+        case .failure:
+            connectionState = .disconnected
         }
     }
 
@@ -1921,193 +1409,28 @@ final class ClawbotChannelService: ObservableObject, ClawbotChannelServiceProtoc
         botState = state
     }
 
-    private func refreshConversationHistory(conversationId: String, clientToken: String) async {
-        await withCheckedContinuation { continuation in
-            httpClient.fetchConversationMessages(conversationId: conversationId, clientToken: clientToken) { [weak self] result in
-                switch result {
-                case .success(let response):
-                    let history = response.messages.compactMap { [weak self] item -> ClawbotMessage? in
-                        self?.makeMessage(from: item)
-                    }
-                    DispatchQueue.main.async {
-                        self?.replaceMessages(history)
-                        if let agentOnline = response.agentOnline {
-                            self?.isBotOnline = agentOnline
-                            self?.botConnectionState = agentOnline ? .online : .offline
-                        }
-                        continuation.resume()
-                    }
-                case .failure(let error):
-                    NSLog("[TRIX-UI] history fetch failed conv=%{public}@ error=%{public}@", conversationId, error.localizedDescription)
-                    continuation.resume()
-                }
+    private func refreshConversationHistory() {
+        guard let conversationId, let clientToken else { return }
+        let revision = socketRevision
+        httpClient.fetchConversationMessages(conversationId: conversationId, clientToken: clientToken) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self, self.socketRevision == revision, case .success(let history) = result else { return }
+                self.transcript.mergeHistory(history.messages, conversationID: conversationId, deviceID: self.deviceId)
+                self.messages = self.transcript.messages
+                self.syncBotBehaviorState()
             }
-        }
-    }
-
-    private func makeMessage(from item: ConversationMessagesResponse.MessageItem) -> ClawbotMessage {
-        let attachment = item.attachments?.first
-        let hasAttachment = (item.attachments?.isEmpty == false)
-        let timestamp = item.createdAt.map {
-            Date(timeIntervalSince1970: TimeInterval($0) / 1000)
-        } ?? Date()
-        let sender: ClawbotMessage.MessageSender =
-            (item.direction?.lowercased() == "outbound") ? .bot : .user
-
-        return ClawbotMessage(
-            id: item.id,
-            content: item.text ?? "",
-            contentType: hasAttachment ? .mixed : .text,
-            mediaUrl: attachment?.publicUrl ?? attachment?.url,
-            mediaMimeType: attachment?.mimeType,
-            timestamp: timestamp,
-            sender: sender
-        )
-    }
-
-    private func upsertMessage(_ message: ClawbotMessage) {
-        var next = messages
-        if let existingIndex = next.firstIndex(where: { $0.id == message.id }) {
-            next[existingIndex] = message
-        } else {
-            next.append(message)
-        }
-        next.sort { $0.timestamp < $1.timestamp }
-        messages = next
-    }
-
-    private func replaceMessages(_ incoming: [ClawbotMessage]) {
-        var deduped: [String: ClawbotMessage] = [:]
-        for message in incoming {
-            deduped[message.id] = message
-        }
-        messages = deduped.values.sorted { $0.timestamp < $1.timestamp }
-    }
-
-    private func beginConnectIfNeeded() -> Bool {
-        connectStateLock.lock()
-        defer { connectStateLock.unlock() }
-
-        if isConnectInFlight {
-            return false
-        }
-
-        switch connectionState {
-        case .connected where isConnectionActive:
-            return false
-        case .connecting, .reconnecting:
-            return false
-        default:
-            break
-        }
-
-        isConnectInFlight = true
-        return true
-    }
-
-    private func endConnectAttempt() {
-        connectStateLock.lock()
-        isConnectInFlight = false
-        connectStateLock.unlock()
-    }
-
-    private func describeConnectionState(_ state: ClawbotConnectionState) -> String {
-        switch state {
-        case .disconnected:
-            return "disconnected"
-        case .connecting:
-            return "connecting"
-        case .connected:
-            return "connected"
-        case .reconnecting(let attempt):
-            return "reconnecting(\(attempt))"
-        case .error(let message):
-            return "error(\(message))"
         }
     }
 
     // MARK: - Study Room Helpers
 
-    /// 处理 study_room_state 事件
     private func handleStudyRoomStateEvent(_ payload: [String: Any]) {
-        let roomCode = payload["roomCode"] as? String ?? ""
-        let reason = payload["reason"] as? String ?? ""
-
-        SecureLogger.shared.info("[ClawbotChannel] Study room state event: \(reason) for room \(roomCode)")
-
-        // 解析房间数据
-        if let roomData = payload["room"] as? [String: Any] {
-            if let room = parseStudyRoomState(from: roomData) {
-                DispatchQueue.main.async {
-                    self.currentStudyRoomState = room
-                }
-            }
+        guard let id = pairedAppUserId ?? userId,
+              let data = try? JSONSerialization.data(withJSONObject: payload),
+              let event = try? JSONDecoder().decode(StudyRoomStateEvent.self, from: data) else { return }
+        if roomSession.receive(event, userID: id) {
+            currentStudyRoomState = roomSession.current
         }
-
-        // 如果房间被删除，清除状态
-        if reason == "deleted" || payload["room"] == nil {
-            DispatchQueue.main.async {
-                self.currentStudyRoomState = nil
-            }
-        }
-    }
-
-    /// 解析 StudyRoomState JSON (使用 snake_case)
-    private func parseStudyRoomState(from json: [String: Any]) -> StudyRoomState? {
-        guard let roomCode = json["room_code"] as? String ?? json["roomCode"] as? String,
-              let hostUserId = json["host_user_id"] as? String ?? json["hostUserId"] as? String else {
-            return nil
-        }
-
-        let sessionStateRaw = json["session_state"] as? String ?? json["sessionState"] as? String ?? "idle"
-        let sessionState = StudyRoomSessionState(rawValue: sessionStateRaw) ?? .idle
-
-        let members: [StudyRoomMember] = (json["members"] as? [[String: Any]] ?? []).compactMap { m in
-            guard let userId = m["user_id"] as? String ?? m["userId"] as? String,
-                  let displayName = m["display_name"] as? String ?? m["displayName"] as? String else {
-                return nil
-            }
-            let statusRaw = m["status"] as? String ?? "online"
-            let joinedAtValue = m["joined_at"] as? Int ?? m["joinedAt"] as? Int ?? 0
-            let lastActiveAtValue = m["last_active_at"] as? Int ?? m["lastActiveAt"] as? Int ?? 0
-            return StudyRoomMember(
-                userId: userId,
-                displayName: displayName,
-                avatarUrl: m["avatar_url"] as? String ?? m["avatarUrl"] as? String,
-                joinedAt: Date(timeIntervalSince1970: TimeInterval(joinedAtValue) / 1000),
-                lastActiveAt: Date(timeIntervalSince1970: TimeInterval(lastActiveAtValue) / 1000),
-                status: StudyRoomMemberStatus(rawValue: statusRaw) ?? .online
-            )
-        }
-
-        var timer: StudyRoomTimerState? = nil
-        if let timerData = json["timer"] as? [String: Any] {
-            let durationSec = timerData["duration_seconds"] as? Int ?? timerData["durationSeconds"] as? Int ?? 0
-            let startedAtVal = timerData["started_at"] as? Int ?? timerData["startedAt"] as? Int ?? 0
-            let endsAtVal = timerData["ends_at"] as? Int ?? timerData["endsAt"] as? Int ?? 0
-            let remainingSec = timerData["remaining_seconds"] as? Int ?? timerData["remainingSeconds"] as? Int ?? 0
-            timer = StudyRoomTimerState(
-                durationSeconds: durationSec,
-                startedAt: Date(timeIntervalSince1970: TimeInterval(startedAtVal) / 1000),
-                endsAt: Date(timeIntervalSince1970: TimeInterval(endsAtVal) / 1000),
-                remainingSeconds: remainingSec
-            )
-        }
-
-        let createdAtValue = json["created_at"] as? Int ?? json["createdAt"] as? Int ?? 0
-        let updatedAtValue = json["updated_at"] as? Int ?? json["updatedAt"] as? Int ?? 0
-
-        return StudyRoomState(
-            roomCode: roomCode,
-            hostUserId: hostUserId,
-            sessionState: sessionState,
-            members: members,
-            maxMembers: json["max_members"] as? Int ?? json["maxMembers"] as? Int ?? 10,
-            version: json["version"] as? Int ?? 1,
-            createdAt: Date(timeIntervalSince1970: TimeInterval(createdAtValue) / 1000),
-            updatedAt: Date(timeIntervalSince1970: TimeInterval(updatedAtValue) / 1000),
-            timer: timer
-        )
     }
 
     private func getOrCreateDeviceId() -> String {
@@ -2193,9 +1516,11 @@ final class ClawbotChannelService: ObservableObject, ClawbotChannelServiceProtoc
         let ttsService = TTSService.shared
 
         await ttsService.stop()
+        guard !Task.isCancelled else { return }
         await ttsService.setVoice(language: ttsLanguage)
 
         do {
+            try Task.checkCancellation()
             try await ttsService.speak(text, language: ttsLanguage.rawValue)
         } catch {
             SecureLogger.shared.error("TTS Error: \(error.localizedDescription)")
@@ -2395,36 +1720,9 @@ final class ClawbotChannelService: ObservableObject, ClawbotChannelServiceProtoc
         heartbeatTimer = Timer.scheduledTimer(withTimeInterval: heartbeatInterval, repeats: true) { [weak self] _ in
             guard let self = self else { return }
 
-            // 发送 ping 消息
-            let pingEnvelope: [String: Any] = ["type": "ping", "payload": [:]]
-            if let data = try? JSONSerialization.data(withJSONObject: pingEnvelope),
-               let text = String(data: data, encoding: .utf8) {
-                self.wsClient.send(text) { error in
-                    if let error = error {
-                        SecureLogger.shared.warning("[ClawbotChannel] Ping failed: \(error.localizedDescription)")
-                        self.handleConnectionLost()
-                    } else {
-                        SecureLogger.shared.debug("[ClawbotChannel] Ping sent")
-                    }
-                }
-            }
+            self.wsClient.ping()
         }
-
-        if let timer = heartbeatTimer {
-            RunLoop.main.add(timer, forMode: .common)
-        }
-    }
-
-    private func handleConnectionLost() {
-        DispatchQueue.main.async {
-            self.connectionState = .reconnecting(attempt: self.reconnectAttempts + 1)
-            self.botConnectionState = .connecting
-            self.isConnectionActive = false
-        }
-
-        if reconnectAttempts < maxReconnectAttempts {
-            attemptReconnect()
-        }
+        if let timer = heartbeatTimer { RunLoop.main.add(timer, forMode: .common) }
     }
 
     private func stopHeartbeat() {
@@ -2436,38 +1734,6 @@ final class ClawbotChannelService: ObservableObject, ClawbotChannelServiceProtoc
 
     deinit {
         stopHeartbeat()
-        pendingMessageCompletions.removeAll()
         SecureLogger.shared.info("[ClawbotChannel] Service deallocated")
-    }
-}
-
-// MARK: - Errors
-
-enum ClawbotError: LocalizedError {
-    case userNotLoggedIn
-    case notConnected
-    case notPaired
-    case timeout
-    case invalidResponse
-    case messageFailed(String)
-    case unknown
-
-    var errorDescription: String? {
-        switch self {
-        case .userNotLoggedIn:
-            return "User not logged in"
-        case .notConnected:
-            return "Not connected to channel server"
-        case .notPaired:
-            return "Not paired with any device"
-        case .timeout:
-            return "Request timed out"
-        case .invalidResponse:
-            return "Invalid response from server"
-        case .messageFailed(let message):
-            return message
-        case .unknown:
-            return "Unknown error"
-        }
     }
 }

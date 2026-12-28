@@ -34,6 +34,7 @@ const mockProfile = {
 
 // Mock hoisted functions
 const mocks = vi.hoisted(() => ({
+  connect: vi.fn(async () => {}),
   // Auth context mock
   useAuth: vi.fn(() => ({
     user: { id: 'user-1', email: 'tester@example.com' },
@@ -107,6 +108,10 @@ vi.mock('../config/supabase', () => ({
 
 vi.mock('../contexts/AuthContext', () => ({
   useAuth: mocks.useAuth
+}));
+
+vi.mock('../contexts/ClawbotChannelContext', () => ({
+  useClawbotChannel: () => ({ connect: mocks.connect, isPaired: true })
 }));
 
 vi.mock('../services/pointsService', () => ({
@@ -521,16 +526,30 @@ describe('Study Screen', () => {
       expect(screen.getByTestId('study-header')).toBeDefined();
     });
 
-    // Skip these tests as they require more complex mock setup for proper error handling
-    // The StudyRoom component handles errors internally via the native client
-    it.skip('should handle error when createStudyRoom fails', async () => {
-      // This test is skipped because proper error handling requires
-      // integration with the actual StudyRoom component
+    async function openRoomControls() {
+      const { default: StudyRoom } = await vi.importActual<typeof import('../components/StudyRoom')>('../components/StudyRoom');
+      renderWithRouter(<StudyRoom isOpen onClose={vi.fn()} />);
+      fireEvent.click((await screen.findAllByRole('button', { name: /房间号加入/ }))[0]);
+    }
+
+    it('should handle error when createStudyRoom fails', async () => {
+      mocks.createStudyRoom.mockRejectedValueOnce(new Error('创建受阻'));
+      await openRoomControls();
+      fireEvent.click(await screen.findByRole('button', { name: /^创建$/ }));
+      await waitFor(() => expect(mocks.showError).toHaveBeenCalledWith('创建受阻'));
+      expect(mocks.showSuccess).not.toHaveBeenCalled();
+      expect(screen.getByRole('button', { name: /^创建$/ })).toBeEnabled();
     });
 
-    it.skip('should handle error when joinStudyRoom fails', async () => {
-      // This test is skipped because proper error handling requires
-      // integration with the actual StudyRoom component
+    it('should handle error when joinStudyRoom fails', async () => {
+      mocks.joinStudyRoom.mockRejectedValueOnce(new Error('房间已满'));
+      await openRoomControls();
+      const input = await screen.findByPlaceholderText(/A1B2C3/);
+      fireEvent.change(input, { target: { value: 'XYZ123' } });
+      fireEvent.click(screen.getByRole('button', { name: /^加入$/ }));
+      await waitFor(() => expect(mocks.showError).toHaveBeenCalledWith('房间已满'));
+      expect(mocks.showSuccess).not.toHaveBeenCalled();
+      expect(input).toHaveValue('XYZ123');
     });
   });
 });

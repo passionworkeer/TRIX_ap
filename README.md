@@ -4,13 +4,15 @@
 
 > 三端一体的 AI 伴侣 — OpenClaw 原生插件 + 多模态实时收发 + 自习室学习陪伴
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
+## 归档复现说明
+
+归档后的维护涵盖 Web 与 iOS 聊天、学习房间、离线队列、Canvas 本地运行时和桌面端网关。下文的三端功能表记录原型设计，实际覆盖范围见[本地验证指南](docs/ARCHIVE_VERIFICATION.md)。其中 WebSocket 和历史消息测试使用合成账号与隔离插件实例，OpenClaw 插件和 Canvas 的服务测试在本机运行。iOS 真机、桌面安装包和外部服务需另行验证。
 
 ---
 
 ## 核心亮点
 
-### OpenClaw 原生插件 — 不是集成，是内置
+### OpenClaw 进程内插件
 
 `trix-openclaw-native` 是 OpenClaw Gateway 的**进程内 Channel 插件**，AI Agent 与 Gateway 共用同一进程，无 HTTP 中继延迟。
 
@@ -32,7 +34,7 @@ OpenClaw Gateway (port 18789)
 | 文件附件（Aliyun OSS）| ✅ |
 | 位置共享（Leaflet / MapKit）| ✅ |
 
-### 三端完全对齐
+### 历史三端功能表
 
 | | Web | iOS | Desktop |
 |-|------|-----|---------|
@@ -260,11 +262,12 @@ studySessionService.startSession()
 ```bash
 git clone https://github.com/passionworkeer/TRIX_ap.git
 cd TRIX_ap
-npm install
-cp .env.example .env.local   # 填写 VITE_SUPABASE_URL 和 VITE_SUPABASE_ANON_KEY
+npm ci
+npm ci --prefix desktop     # 仅桌面开发需要
+cp .env.example .env.local  # 仅填写自己测试环境的配置
 
-npm run dev                  # Web → http://localhost:5173
-npm run dev:desktop          # Desktop 开发模式
+npm run dev -- --host 127.0.0.1
+npm run dev:desktop
 # iOS: open ios/TRIX3DCompanion/TRIX3DCompanion.xcodeproj
 ```
 
@@ -278,7 +281,7 @@ ios/TRIX3DCompanion/    # iOS（SwiftUI + MVVM + SQLite.swift）
 packages/
 ├── trix-openclaw-native/   # ⭐ OpenClaw 原生 Channel 插件
 └── trix-canvas-service/    # TRIX Canvas AI 生成服务
-skills/trix-gen-skill/      # AI Gen Skill（Claude Code Skill）
+skills/trix-canvas-skill/   # Canvas 工具与打包运行时
 database/               # Supabase Schema
 tests/smoke/            # Node.js 冒烟测试
 tests/e2e/              # Playwright E2E（Web + Desktop 双模式）
@@ -298,25 +301,21 @@ docs/                   # 50+ 架构文档
 
 ---
 
-## 测试与部署
+## 测试与本地构建
+
+Node.js 22、npm 10、Python 3、FFmpeg 和 FFprobe 的准备步骤，以及各测试套件的边界见[本地验证指南](docs/ARCHIVE_VERIFICATION.md)。
 
 ```bash
-npm run test:unit        # 单元测试（Vitest，覆盖率报告）
-npm run test:smoke       # 冒烟测试（Node.js）
-npm run test:e2e         # E2E（Playwright，Chromium/Firefox/WebKit）
-npm run test:all         # 全部测试
-
-npm run build            # Web → dist/（可部署至 Vercel / Netlify / CF Pages）
-npm run build:desktop    # Desktop → NSIS 安装包 + 便携 exe
+npm run type-check
+npm run lint
+npm run test:run -- --pool=forks --maxWorkers=1 --no-file-parallelism
+npm run test:smoke
+npm run test:server
+npm run build
+npm run build:desktop
 ```
 
-### 生产环境
-
-| 服务 | 地址 |
-|------|------|
-| Web 前端 | http://TRIX_SERVER_HOST |
-| TRIX Native | http://TRIX_SERVER_HOST:8788 |
-| Gateway | ws://TRIX_SERVER_HOST:18789 |
+`build:desktop` 产出 Electron 主进程、预加载与渲染进程的构建文件。浏览器 E2E、桌面安装包、签名发布和线上部署均为独立步骤。
 
 ---
 
@@ -338,4 +337,4 @@ npm run build:desktop    # Desktop → NSIS 安装包 + 便携 exe
 
 ## License
 
-MIT — 参见 [LICENSE](LICENSE)
+历史 README 标注为 MIT。当前仓库根目录缺少对应的 LICENSE 正文，归档维护保留原声明，未补写授权条款。

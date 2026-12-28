@@ -19,6 +19,8 @@ SYNC_TOP_LEVEL_FILES = (
     ".env.example",
     "README.md",
     "canvasSecurity.js",
+    "db.js",
+    "migrate.js",
     "package.json",
     "proxy.js",
     "relay.js",
@@ -108,13 +110,13 @@ def sync_packaged_canvas_service(
 
 def default_canvas_data_dir() -> Path:
     return Path(
-        os.environ.get("CANVAS_DATA_DIR", str(RUNTIME_ROOT / "data"))
+        os.environ.get("CANVAS_DATA_DIR") or RUNTIME_ROOT / "data"
     ).expanduser().resolve()
 
 
 def default_canvas_export_dir() -> Path:
     return Path(
-        os.environ.get("CANVAS_EXPORT_DIR", str(RUNTIME_ROOT / "exports"))
+        os.environ.get("CANVAS_EXPORT_DIR") or RUNTIME_ROOT / "exports"
     ).expanduser().resolve()
 
 
@@ -128,7 +130,8 @@ def ensure_canvas_runtime_dirs() -> tuple[Path, Path]:
 
 
 def ensure_canvas_node_runtime(service_dir: Path) -> None:
-    if (service_dir / "node_modules" / "express").exists():
+    probe = ["node", str(SCRIPT_DIR / "check_node_runtime.cjs"), str(service_dir.resolve())]
+    if subprocess.run(probe, cwd=service_dir, capture_output=True).returncode == 0:
         return
     npm_bin = shutil.which("npm")
     if not npm_bin:
@@ -141,6 +144,7 @@ def ensure_canvas_node_runtime(service_dir: Path) -> None:
         [npm_bin, "install", "--no-fund", "--no-audit"],
         cwd=str(service_dir),
         check=True,
-        stdout=sys.stdout,
+        stdout=sys.stderr,
         stderr=sys.stderr,
     )
+    subprocess.run(probe, cwd=service_dir, check=True)

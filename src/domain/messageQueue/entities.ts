@@ -26,12 +26,17 @@ export const DEFAULT_RETRY_POLICY: RetryPolicy = {
   maxDelayMs: 30000,
 };
 
-/** Pending message entity - represents a message awaiting delivery */
+/** No credentials. Legacy rows without an explicit target stay queued for review. */
+export type DeliveryTarget =
+  | { kind: 'supabase'; userId: string }
+  | { kind: 'native'; userId: string; accountId: string; clientId: string; server: string };
+
 export interface PendingMessage {
   /** Unique identifier for this queued message */
   id: string;
   /** Target conversation or friend ID */
   conversationId: string;
+  target?: DeliveryTarget;
   /** Message text content */
   text: string;
   /** Optional media URI (image, voice, file) */
@@ -64,6 +69,7 @@ export interface PendingMessage {
 export function createPendingMessage(input: {
   id: string;
   conversationId: string;
+  target?: DeliveryTarget;
   text: string;
   messageType?: 'text' | 'image' | 'video' | 'file' | 'voice' | 'mixed';
   mediaUri?: string;
@@ -75,6 +81,7 @@ export function createPendingMessage(input: {
   return {
     id: input.id,
     conversationId: input.conversationId,
+    target: input.target,
     text: input.text,
     mediaUri: input.mediaUri,
     mediaType: input.mediaType,
@@ -102,7 +109,7 @@ export function calculateNextRetryDelay(policy: RetryPolicy, retryCount: number)
 
 /** Check if a message is eligible for retry based on policy */
 export function canRetry(message: PendingMessage, policy: RetryPolicy): boolean {
-  if (message.status === 'sent') return false;
+  if (message.status === 'sent' || message.status === 'sending') return false;
   if (message.retryCount >= policy.maxRetries) return false;
 
   if (message.nextRetryAt) {
@@ -120,6 +127,8 @@ export function markMessageSent(message: PendingMessage, serverMessageId: string
     ...message,
     status: 'sent',
     serverMessageId,
+    lastError: undefined,
+    nextRetryAt: undefined,
     lastAttemptAt: new Date().toISOString(),
   };
 }

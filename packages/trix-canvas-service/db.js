@@ -1,13 +1,27 @@
 import Database from 'better-sqlite3';
-import { resolve, join } from 'path';
-import { existsSync, mkdirSync } from 'fs';
+import { resolve, join } from 'node:path';
+import { existsSync, mkdirSync, readdirSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
-const DATA_ROOT = process.env.CANVAS_DATA_DIR ? resolve(process.env.CANVAS_DATA_DIR) : resolve('./data');
-if (!existsSync(DATA_ROOT)) {
+// The HTTP service loads its environment before importing this module. The
+// offline importer explicitly binds it to an empty staging directory instead.
+export const DATA_ROOT = resolve(process.env.CANVAS_DATA_DIR || fileURLToPath(new URL('./data', import.meta.url)));
+const dbPath = join(DATA_ROOT, 'canvas.sqlite');
+const previous = resolve('data', 'canvas.sqlite');
+if (!process.env.CANVAS_DATA_DIR && previous !== dbPath && existsSync(previous)) {
+  throw new Error('Found a previous working-directory database. Set CANVAS_DATA_DIR explicitly before starting.');
+}
+if (!existsSync(dbPath)) {
+  const hasLegacyData = ['projects', 'nodes', 'files', 'edges', 'sessions'].some(table => {
+    const directory = join(DATA_ROOT, table);
+    return existsSync(directory) && readdirSync(directory).some(name => name.endsWith('.json'));
+  });
+  if (hasLegacyData) {
+    throw new Error('Legacy Canvas data found. Use node migrate.js --backup-dir <offline-copy> before starting.');
+  }
   mkdirSync(DATA_ROOT, { recursive: true });
 }
 
-const dbPath = join(DATA_ROOT, 'canvas.sqlite');
 const db = new Database(dbPath);
 
 db.pragma('journal_mode = WAL');
@@ -61,6 +75,7 @@ db.exec(`
     FOREIGN KEY(source_node_id) REFERENCES nodes(id) ON DELETE CASCADE,
     FOREIGN KEY(target_node_id) REFERENCES nodes(id) ON DELETE CASCADE
   );
+  CREATE INDEX IF NOT EXISTS idx_edges_lookup ON edges(user_id, project_id);
 
   CREATE TABLE IF NOT EXISTS files (
     id TEXT PRIMARY KEY,
@@ -80,6 +95,7 @@ db.exec(`
     updated_at TEXT NOT NULL,
     FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
   );
+  CREATE INDEX IF NOT EXISTS idx_files_lookup ON files(user_id, project_id);
 
   CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
@@ -102,6 +118,7 @@ db.exec(`
     updated_at TEXT NOT NULL,
     FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
   );
+  CREATE INDEX IF NOT EXISTS idx_sessions_lookup ON sessions(user_id, project_id);
 `);
 
 export default db;

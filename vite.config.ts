@@ -10,6 +10,7 @@ export default defineConfig(({ mode }: ConfigEnv) => {
     target: 'es2015',
     minify: 'terser' as const,
     terserOptions: {
+      maxWorkers: process.env.CI ? 1 : undefined,
       compress: {
         drop_console: true,
         drop_debugger: true,

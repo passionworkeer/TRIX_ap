@@ -77,10 +77,13 @@ const MessageInput: React.FC<MessageInputProps> = ({
   const hasDraftText = draftInput.trim().length > 0;
   const isExpanded = isInputFocused || hasDraftText || attachmentPreviews.length > 0;
 
+  const canSend = (hasDraftText || attachmentPreviews.length > 0) &&
+    (!isBotConversation || isPaired) && !uploadingFile && !isUploadingVoice;
+
   const handleKeyDown = (event: React.KeyboardEvent) => {
     if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
-      onSend(draftInput);
+      if (canSend) onSend(draftInput);
     }
   };
 
@@ -171,6 +174,7 @@ const MessageInput: React.FC<MessageInputProps> = ({
 
             <motion.button
               type="button"
+              disabled={uploadingFile || (isBotConversation && !isPaired)}
               onClick={() => fileInputRef.current?.click()}
               {...iosIconButtonMotion}
               className="ios-pressable ios-icon-button-compact ios-surface-button flex h-8 w-8 shrink-0 items-center justify-center"
@@ -242,11 +246,7 @@ const MessageInput: React.FC<MessageInputProps> = ({
             <motion.button
               type="button"
               onClick={() => onSend(draftInput)}
-              disabled={
-                (!hasDraftText && attachmentPreviews.length === 0) ||
-                (isBotConversation && !isPaired) ||
-                uploadingFile
-              }
+              disabled={!canSend}
               {...iosIconButtonMotion}
               className={`ios-pressable flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-all disabled:cursor-not-allowed disabled:opacity-50 ${
                 hasDraftText || attachmentPreviews.length > 0

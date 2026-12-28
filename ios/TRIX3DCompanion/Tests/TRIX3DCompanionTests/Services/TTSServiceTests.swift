@@ -528,7 +528,7 @@ final class TTSServiceTests: XCTestCase {
 
     // MARK: - Settings Tests
 
-    func test TTSSettings_defaultValues() {
+    func testTTSSettings_defaultValues() {
         // Arrange
         let settings = TTSSettings()
 
@@ -540,7 +540,7 @@ final class TTSServiceTests: XCTestCase {
         XCTAssertEqual(settings.volume, 1.0, "Should have default volume")
     }
 
-    func test TTSSettings_getVoice() {
+    func testTTSSettings_getVoice() {
         // Arrange
         let settings = TTSSettings(language: .chinese)
 
@@ -552,7 +552,7 @@ final class TTSServiceTests: XCTestCase {
         XCTAssertEqual(voice?.language, "zh-CN", "Voice should match language")
     }
 
-    func test TTSSettings_codable() {
+    func testTTSSettings_codable() {
         // Arrange
         let originalSettings = TTSSettings(
             isEnabled: false,
@@ -580,14 +580,14 @@ final class TTSServiceTests: XCTestCase {
 
     // MARK: - Enum Tests
 
-    func test TTSLanguage_allCases() {
+    func testTTSLanguage_allCases() {
         // Assert
         XCTAssertFalse(TTSLanguage.allCases.isEmpty, "Should have language cases")
         XCTAssertTrue(TTSLanguage.allCases.contains(.chinese), "Should have Chinese")
         XCTAssertTrue(TTSLanguage.allCases.contains(.english), "Should have English")
     }
 
-    func test TTSLanguage_rawValues() {
+    func testTTSLanguage_rawValues() {
         // Assert
         XCTAssertEqual(TTSLanguage.chinese.rawValue, "zh-CN", "Chinese raw value should be zh-CN")
         XCTAssertEqual(TTSLanguage.english.rawValue, "en-US", "English raw value should be en-US")
@@ -651,7 +651,7 @@ final class TTSServiceTests: XCTestCase {
 
 extension TTSServiceTests {
 
-    func test TTSError_textEmpty_description() {
+    func testTTSError_textEmpty_description() {
         // Arrange
         let error = TTSError.textEmpty
 
@@ -659,7 +659,7 @@ extension TTSServiceTests {
         XCTAssertNotNil(error.localizedDescription, "Should have error description")
     }
 
-    func test TTSError_localizedErrorConformance() {
+    func testTTSError_localizedErrorConformance() {
         // Arrange
         let error: Error = TTSError.textEmpty
 

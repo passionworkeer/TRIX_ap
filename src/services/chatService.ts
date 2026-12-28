@@ -13,7 +13,7 @@ import type { ChatMessage, UnreadCount } from '../config/supabase';
  * @throws {Error} 如果用户未登录
  * @returns {Promise<string>} 用户 ID
  */
-async function getCurrentUserId(): Promise<string> {
+export async function getCurrentUserId(): Promise<string> {
   const { data: { session }, error } = await supabase.auth.getSession();
 
   if (error) {
@@ -225,10 +225,12 @@ export async function searchMessages(
 export async function sendMessage(
   friendId: string,
   sender: 'user' | 'friend' | 'bot',
-  text: string
+  text: string,
+  expectedUserId?: string,
 ): Promise<string | null> {
   try {
     const userId = await getCurrentUserId();
+    if (expectedUserId && userId !== expectedUserId) throw new Error('会话已变更');
 
     // Validate message text if provided
     if (text) {
@@ -302,10 +304,12 @@ export async function sendMessageWithMedia(
       size?: number;
     };
   },
-  messageType: 'image' | 'video' | 'file' | 'mixed' | 'voice'
+  messageType: 'image' | 'video' | 'file' | 'mixed' | 'voice',
+  expectedUserId?: string,
 ): Promise<string | null> {
   try {
     const userId = await getCurrentUserId();
+    if (expectedUserId && userId !== expectedUserId) throw new Error('会话已变更');
 
     // Build conversation ID
     const conversationId = userId < friendId

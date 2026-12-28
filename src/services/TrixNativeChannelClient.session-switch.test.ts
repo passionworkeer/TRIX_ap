@@ -10,6 +10,7 @@ class MockWebSocket {
   static CLOSING = 2;
   static CLOSED = 3;
   static instances: MockWebSocket[] = [];
+  static autoOpen = true;
 
   readonly url: string;
   readonly protocols?: string | string[];
@@ -27,7 +28,7 @@ class MockWebSocket {
     this.url = url;
     this.protocols = protocols;
     MockWebSocket.instances.push(this);
-    queueMicrotask(() => {
+    if (MockWebSocket.autoOpen) queueMicrotask(() => {
       this.readyState = MockWebSocket.OPEN;
       this.onopen?.(new Event('open'));
     });
@@ -93,6 +94,8 @@ describe('TrixNativeChannelClient session switching', () => {
     vi.resetModules();
     vi.clearAllMocks();
     MockWebSocket.instances.length = 0;
+    MockWebSocket.autoOpen = true;
+    mockFetch.mockReset();
 
     Object.keys(localStorageStore).forEach((key) => {
       delete localStorageStore[key];
@@ -168,6 +171,7 @@ describe('TrixNativeChannelClient session switching', () => {
   afterEach(async () => {
     const { default: client } = await import('./TrixNativeChannelClient');
     client.disconnect();
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
@@ -231,5 +235,139 @@ describe('TrixNativeChannelClient session switching', () => {
         },
       }),
     );
+  });
+
+  it('shares one handshake and one history load across concurrent callers', async () => {
+    MockWebSocket.autoOpen = false;
+    mockFetch.mockResolvedValue(jsonResponse({ messages: [], agentOnline: true }));
+    const { default: client } = await import('./TrixNativeChannelClient');
+    client.setAuthUser('user-123');
+    const finished = vi.fn();
+    const opening = Promise.all([client.connect().then(finished), client.connect().then(finished)]);
+    await flushMicrotasks();
+    expect(finished).not.toHaveBeenCalled();
+    expect(MockWebSocket.instances).toHaveLength(1);
+    const socket = MockWebSocket.instances[0]!;
+    socket.readyState = MockWebSocket.OPEN;
+    socket.onopen?.(new Event('open'));
+    await opening;
+    expect(finished).toHaveBeenCalledTimes(2);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects an unopened connection on close and stops retrying after a manual disconnect', async () => {
+    vi.useFakeTimers();
+    MockWebSocket.autoOpen = false;
+    const { default: client } = await import('./TrixNativeChannelClient');
+    client.setAuthUser('user-123');
+    const closed = vi.fn();
+    const opening = client.connect().catch(closed);
+    MockWebSocket.instances[0]!.emitClose(1006);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(closed).toHaveBeenCalledTimes(1);
+    await opening;
+    client.disconnect();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(MockWebSocket.instances).toHaveLength(1);
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it('bounds a stalled handshake and reconnects only once', async () => {
+    vi.useFakeTimers();
+    MockWebSocket.autoOpen = false;
+    const { default: client } = await import('./TrixNativeChannelClient');
+    client.setAuthUser('user-123');
+    const rejected = vi.fn();
+    const opening = client.connect().catch(rejected);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(rejected).toHaveBeenCalledTimes(1);
+    await opening;
+    expect(MockWebSocket.instances[0]!.close).toHaveBeenCalledTimes(1);
+    MockWebSocket.autoOpen = true;
+    mockFetch.mockResolvedValue(jsonResponse({ messages: [], agentOnline: true }));
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(MockWebSocket.instances).toHaveLength(2);
+    expect(client.isConnected()).toBe(true);
+  });
+
+  it('cancels an in-progress send if the conversation changes while connecting', async () => {
+    MockWebSocket.autoOpen = false;
+    const { default: client } = await import('./TrixNativeChannelClient');
+    client.setAuthUser('user-123');
+    const cancelled = vi.fn();
+    const sending = client.sendMessage({ text: 'test' }).catch(cancelled);
+    client.setAuthUser('user-456');
+    await flushMicrotasks();
+    await flushMicrotasks();
+    expect(cancelled).toHaveBeenCalledTimes(1);
+    await sending;
+    expect(mockFetch).not.toHaveBeenCalled();
+    expect(client.isConnected()).toBe(false);
+    expect(MockWebSocket.instances[0]!.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows sends while history stalls, then expires only the history request', async () => {
+    vi.useFakeTimers();
+    let resolveHistory!: (value: Response) => void;
+    mockFetch.mockImplementationOnce(() => new Promise<Response>(resolve => { resolveHistory = resolve; }));
+    mockFetch.mockResolvedValueOnce(jsonResponse({ success: true }));
+    const { default: client } = await import('./TrixNativeChannelClient');
+    client.setAuthUser('user-123');
+    const error = vi.fn();
+    const history = vi.fn();
+    client.on('error', error);
+    client.on('history', history);
+    const sending = client.sendMessage({ text: 'still online', clientMessageId: 'outgoing' });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    await expect(sending).resolves.toBe('outgoing');
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(mockFetch.mock.calls[0]?.[1].signal.aborted).toBe(true);
+    expect(client.isConnected()).toBe(true);
+    expect(MockWebSocket.instances).toHaveLength(1);
+    expect(error).toHaveBeenCalledWith(expect.objectContaining({ code: 'HISTORY_UNAVAILABLE' }));
+    resolveHistory(jsonResponse({ messages: [], agentOnline: true }));
+    await flushMicrotasks();
+    await flushMicrotasks();
+    expect(history).not.toHaveBeenCalled();
+    expect((await client.checkPairingStatus()).botOnline).toBe(false);
+    client.disconnect();
+  });
+
+  it('preserves a newer presence update when the initial snapshot arrives late', async () => {
+    let resolveHistory!: (value: Response) => void;
+    mockFetch.mockImplementation(() => new Promise<Response>(resolve => { resolveHistory = resolve; }));
+    const { default: client } = await import('./TrixNativeChannelClient');
+    client.setAuthUser('user-123');
+    const history = vi.fn();
+    client.on('history', history);
+    await client.connect();
+    MockWebSocket.instances[0]!.onmessage?.({
+      data: JSON.stringify({ type: 'agent.status', payload: { online: true } }),
+    } as MessageEvent);
+    resolveHistory(jsonResponse({ messages: [], agentOnline: false }));
+    await flushMicrotasks();
+    await flushMicrotasks();
+    expect(history).toHaveBeenCalledWith([]);
+    expect((await client.checkPairingStatus()).botOnline).toBe(true);
+    client.disconnect();
+  });
+
+  it('ignores late history and online state after a disconnect, even if fetch ignores abort', async () => {
+    let resolveHistory!: (value: Response) => void;
+    mockFetch.mockImplementation(() => new Promise<Response>(resolve => { resolveHistory = resolve; }));
+    const { default: client } = await import('./TrixNativeChannelClient');
+    client.setAuthUser('user-123');
+    const history = vi.fn();
+    client.on('history', history);
+    const opening = client.connect();
+    await flushMicrotasks();
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    client.disconnect();
+    resolveHistory(jsonResponse({ messages: [], agentOnline: true }));
+    await opening;
+    expect(history).not.toHaveBeenCalled();
+    expect((await client.checkPairingStatus()).botOnline).toBe(false);
+    expect(mockFetch.mock.calls[0]?.[1].signal.aborted).toBe(true);
   });
 });

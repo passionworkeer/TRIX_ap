@@ -4,66 +4,13 @@
  */
 import { describe, expect, it } from 'vitest';
 
-// ── Test subjects — import directly from the source ─────────────────────────
 import {
-  // Re-exported validation helpers are at module level.
-  // We test them by calling through the module boundary (setupIpcHandlers is
-  // the only caller, but we can import the helpers if they are exported, or
-  // test them via the actual IPC handlers with mocked dependencies).
-  // Since the helpers are NOT exported, we test them by verifying the
-  // side-effects they produce on the IPC handlers. We import the module to
-  // access the file's symbols, but since ipc.ts has module-level state we
-  // must reset it between tests.
-} from '../ipc';
-
-// We re-declare the pure helpers here to test their logic directly.
-// This mirrors the implementation in ipc.ts — one source of truth.
-function isSafeString(value: unknown, maxLen = 256): string {
-  if (typeof value !== 'string') throw new Error('Expected string');
-  if (value.length > maxLen) throw new Error('Input too long');
-  return value;
-}
-
-function isValidBotState(value: unknown): string {
-  if (typeof value !== 'string') throw new Error('Expected string');
-  if (!['IDLE', 'THINKING', 'SPEAKING'].includes(value))
-    throw new Error('Invalid bot state');
-  return value;
-}
-
-type AllowedCommand = { cmd: string; args?: string[]; description: string };
-const ALLOWED_COMMANDS: AllowedCommand[] = [
-  { cmd: 'status', description: 'OpenClaw status' },
-  { cmd: 'doctor', description: 'Health check' },
-  { cmd: 'agents', args: ['list'], description: 'List agents' },
-  { cmd: 'skills', args: ['list'], description: 'List skills' },
-  { cmd: 'pairing', args: ['create'], description: 'Create pairing code' },
-  { cmd: 'backup', args: ['list'], description: 'List backups' },
-  { cmd: 'backup', args: ['create'], description: 'Create a new backup' },
-];
-
-function isAllowedCommand(fullCmd: string): boolean {
-  const parts = fullCmd.trim().split(/\s+/);
-  const primary = parts[0]?.toLowerCase() ?? '';
-  return ALLOWED_COMMANDS.some(
-    (ac) =>
-      ac.cmd === primary &&
-      (ac.args === undefined ||
-        parts.slice(1).map((a) => a.toLowerCase()).join(' ') === ac.args.join(' '))
-  );
-}
-
-function sanitizeSkillName(name: string): string {
-  if (!/^[a-zA-Z0-9_-]+$/.test(name)) throw new Error('Invalid skill name');
-  if (name.length > 128) throw new Error('Skill name too long');
-  return name;
-}
-
-function sanitizeBackupId(id: string): string {
-  if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error('Invalid backup ID');
-  if (id.length > 128) throw new Error('Backup ID too long');
-  return id;
-}
+  isSafeString,
+  isValidBotState,
+  isAllowedCommand,
+  sanitizeSkillName,
+  sanitizeBackupId,
+} from './ipc-input';
 
 // ── isSafeString ─────────────────────────────────────────────────────────────
 describe('isSafeString', () => {

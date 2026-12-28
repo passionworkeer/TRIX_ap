@@ -7,53 +7,52 @@ import { IMAGES } from '../constants';
 import { AppRoutes } from '../types';
 import { useClawbotChannel } from '../contexts/ClawbotChannelContext';
 import { useCamera } from '../hooks/useCamera';
-import { uploadFile } from '../services/uploadService';
+import { useAuth } from '../contexts/AuthContext';
+import { nativeDraftKey } from '../features/chat/utils/nativeDraftKey';
 import { getErrorMessage } from '../utils/errorHandler';
 import {
   PAIRING_REQUIRED_TOAST_MESSAGE,
   PAIRING_REQUIRED_TOAST_OPTIONS
 } from '../utils/pairingToast';
 
-type SnapshotActionKey = 'identify' | 'extract_text' | 'study_points' | 'next_steps';
+type SnapshotRequest = { phase: 'upload' | 'send' };
 
-const SNAPSHOT_ACTIONS: Array<{ key: SnapshotActionKey; label: string; prompt: string }> = [
-  {
-    key: 'identify',
-    label: '识别画面内容',
-    prompt: '请详细识别这张图片里的主体内容、关键物体和可能场景。',
-  },
-  {
-    key: 'extract_text',
-    label: '提取图片文字',
-    prompt: '请提取这张图片中的全部可读文字，并按结构整理。',
-  },
-  {
-    key: 'study_points',
-    label: '生成学习要点',
-    prompt: '请基于图片内容提炼学习要点，给出3-5条重点。',
-  },
-  {
-    key: 'next_steps',
-    label: '给出下一步建议',
-    prompt: '请结合图片内容，给出可执行的下一步行动建议。',
-  },
-];
+const SNAPSHOT_ACTIONS = ['identify', 'extractText', 'generateStudyPoints', 'nextSteps'] as const;
+type SnapshotActionKey = typeof SNAPSHOT_ACTIONS[number];
 
 const Snapshot: React.FC = () => {
+  const { user } = useAuth();
+  const { isPaired } = useClawbotChannel();
+  const scope = isPaired ? nativeDraftKey(user?.id) : null;
+  return <SnapshotView key={JSON.stringify([user?.id, scope])} scope={scope} ownerId={user?.id} />;
+};
+
+const SnapshotView: React.FC<{ scope: string | null; ownerId?: string }> = ({ scope, ownerId }) => {
   const [isResult, setIsResult] = useState(false);
-  const [isScanning, setIsScanning] = useState(false);
   const [useMockCamera, setUseMockCamera] = useState(false);
   const [selectedAction, setSelectedAction] = useState<SnapshotActionKey | null>(null);
   const [promptText, setPromptText] = useState('');
-  const [uploading, setUploading] = useState(false);
+  const [phase, setPhase] = useState<SnapshotRequest['phase'] | null>(null);
+  const uploading = phase !== null;
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const fallbackTriggeredRef = useRef(false);
+  const onCameraError = useCallback(() => setUseMockCamera(true), []);
   const navigate = useNavigate();
   const { t } = useTranslation();
-  const { isConnected, isPaired } = useClawbotChannel();
+  const { isConnected, isPaired, uploadAttachment, sendMessage } = useClawbotChannel();
+  const pending = useRef<SnapshotRequest | null>(null);
+  useEffect(() => {
+    // A disconnect may cancel an upload, but a submitted message might
+    // already have been delivered. Wait for its acknowledgement before retry.
+    if ((!isConnected || !isPaired) && pending.current?.phase === 'upload') {
+      pending.current = null;
+      setPhase(null);
+    }
+  }, [isConnected, isPaired]);
+  useEffect(() => () => { pending.current = null; }, []);
 
   const {
     videoRef,
+    status,
     isReady,
     capturedPhoto,
     startCamera,
@@ -66,49 +65,27 @@ const Snapshot: React.FC = () => {
     isSupported: isCameraSupported,
   } = useCamera({
     facingMode: 'environment',
-    onError: (err) => {
-      console.error(t('snapshot.cameraError'), err);
-      if (!fallbackTriggeredRef.current) {
-        fallbackTriggeredRef.current = true;
-        setUseMockCamera(true);
-      }
-    },
+    onError: onCameraError,
   });
 
+  const isScanning = status === 'capturing';
+  const showPreview = !isResult && !useMockCamera && !capturedPhoto;
   useEffect(() => {
-    if (isResult) {
-      stopCamera();
-      return;
-    }
-
-    if (isCameraSupported && !useMockCamera) {
-      void startCamera();
-    }
-
-    return () => {
-      stopCamera();
-    };
-  }, [isResult, isCameraSupported, useMockCamera, startCamera, stopCamera]);
+    if (!isCameraSupported || !showPreview) return;
+    void startCamera();
+    return stopCamera;
+  }, [showPreview, isCameraSupported, startCamera, stopCamera]);
 
   const handleCapture = () => {
-    if (capturedPhoto) return;
+    if (capturedPhoto || isScanning) return;
 
     if (useMockCamera || !isReady) {
       toast.error(t('snapshot.cannotGetCamera'));
       return;
     }
 
-    setIsScanning(true);
-    const result = capture();
-
-    if (!result) {
-      setIsScanning(false);
-      return;
-    }
-
-    window.setTimeout(() => {
-      setIsScanning(false);
-    }, 450);
+    // Only the Blob is sent. Avoid encoding a second full-size JPEG as base64.
+    capture({ includeDataUrl: false });
   };
 
   const handleFileChange = useCallback(
@@ -139,28 +116,31 @@ const Snapshot: React.FC = () => {
   };
 
   const handleRetake = () => {
+    if (pending.current?.phase === 'send') return;
+    pending.current = null;
+    setPhase(null);
     clearPhoto();
     setSelectedAction(null);
     setPromptText('');
     setIsResult(false);
-
-    if (!useMockCamera && isCameraSupported) {
-      void startCamera();
-    }
   };
 
   const handleSelectAction = (key: SnapshotActionKey) => {
-    const selected = SNAPSHOT_ACTIONS.find(item => item.key === key);
-    if (!selected) return;
-
     setSelectedAction(key);
-    setPromptText(selected.prompt);
+    setPromptText(t(`snapshot.prompts.${key}`));
   };
 
   const handleSendToClawbot = async () => {
+    if (pending.current) return;
     if (!isConnected || !isPaired) {
       toast.error(PAIRING_REQUIRED_TOAST_MESSAGE, PAIRING_REQUIRED_TOAST_OPTIONS);
       navigate(AppRoutes.PAIRING);
+      return;
+    }
+    if (!scope || nativeDraftKey(ownerId) !== scope) {
+      // Another valid pairing may now be active. Never redirect that account
+      // into a fresh pairing attempt or upload the previous user's capture.
+      toast.error(t('snapshot.sessionChanged'));
       return;
     }
     if (!capturedPhoto?.blob) {
@@ -173,8 +153,11 @@ const Snapshot: React.FC = () => {
       return;
     }
 
+    const request: SnapshotRequest = { phase: 'upload' };
+    pending.current = request;
+    const current = () => pending.current === request && nativeDraftKey(ownerId) === scope;
     try {
-      setUploading(true);
+      setPhase(request.phase);
 
       const mimeType = capturedPhoto.blob.type || 'image/jpeg';
       const extension = mimeType.includes('png') ? 'png' : 'jpg';
@@ -184,7 +167,26 @@ const Snapshot: React.FC = () => {
         { type: mimeType }
       );
 
-      const uploadResult = await uploadFile(file, 'image');
+      const uploaded = await uploadAttachment(file, { kind: 'image', fileName: file.name });
+      if (!current()) return;
+      // Send only this capture. Never put media, prompts or pending actions
+      // into router history, where a reload could replay them on another chat.
+      request.phase = 'send';
+      setPhase(request.phase);
+      await sendMessage(promptText.trim(), 'mixed', uploaded.url, uploaded.mimeType,
+        { originalName: uploaded.fileName, size: uploaded.size },
+        [{
+          uploadId: uploaded.attachmentId,
+          kind: 'image',
+          url: uploaded.url,
+          mimeType: uploaded.mimeType,
+          fileName: uploaded.fileName,
+          size: uploaded.size,
+          width: uploaded.width,
+          height: uploaded.height,
+        }],
+      );
+      if (!current()) return;
 
       navigate(generatePath(AppRoutes.CHAT_DETAIL, { friendId: 'clawbot' }), {
         state: {
@@ -192,15 +194,16 @@ const Snapshot: React.FC = () => {
           name: 'TRIX Bot',
           avatar: IMAGES.WIZARD_BOY_LOGIN,
           isBot: true,
-          photoUri: uploadResult.uri,
-          autoSendPrompt: promptText.trim(),
           source: 'snapshot',
         },
       });
     } catch (error: unknown) {
-      toast.error(getErrorMessage(error, '上传失败，请重试'));
+      if (current()) toast.error(getErrorMessage(error, t('snapshot.sendFailed')));
     } finally {
-      setUploading(false);
+      if (pending.current === request) {
+        pending.current = null;
+        setPhase(null);
+      }
     }
   };
 
@@ -211,6 +214,7 @@ const Snapshot: React.FC = () => {
           <button
             type="button"
             onClick={handleRetake}
+            disabled={phase === 'send'}
             className="ios-pressable ios-icon-button ios-secondary-button flex h-10 w-10 items-center justify-center text-white"
             aria-label={t('snapshot.backToCamera')}
           >
@@ -245,15 +249,16 @@ const Snapshot: React.FC = () => {
               {SNAPSHOT_ACTIONS.map(action => (
                 <button
                   type="button"
-                  key={action.key}
-                  onClick={() => handleSelectAction(action.key)}
+                  key={action}
+                  disabled={uploading}
+                  onClick={() => handleSelectAction(action)}
                   className={`ios-pressable px-3 py-2 rounded-xl text-sm border transition-colors ${
-                    selectedAction === action.key
+                    selectedAction === action
                       ? 'bg-cyan-500 text-white border-cyan-400'
                       : 'ios-secondary-button text-white border-white/20'
                   }`}
                 >
-                  {action.label}
+                  {t(`snapshot.${action}`)}
                 </button>
               ))}
             </div>
@@ -262,6 +267,7 @@ const Snapshot: React.FC = () => {
               <p className="text-xs text-slate-300 mb-2">{t('snapshot.prompt')}</p>
               <textarea
                 value={promptText}
+                disabled={uploading}
                 onChange={(event) => setPromptText(event.target.value)}
                 placeholder={t('snapshot.promptPlaceholder')}
                 className="w-full min-h-[120px] rounded-xl bg-black/30 border border-white/15 text-white text-sm px-3 py-2 outline-none focus:border-cyan-400"
@@ -272,6 +278,7 @@ const Snapshot: React.FC = () => {
               <button
                 type="button"
                 onClick={handleRetake}
+                disabled={phase === 'send'}
                 className="ios-pressable ios-secondary-button flex-1 rounded-xl border border-white/20 px-4 py-3 text-white"
               >
                 {t('snapshot.retake')}
@@ -298,7 +305,7 @@ const Snapshot: React.FC = () => {
 
   return (
     <div className="relative h-screen w-full overflow-hidden flex flex-col bg-black">
-      {!useMockCamera && isReady ? (
+      {showPreview && (
         <video
           ref={videoRef}
           autoPlay
@@ -306,7 +313,8 @@ const Snapshot: React.FC = () => {
           muted
           className="absolute inset-0 w-full h-full object-cover z-0"
         />
-      ) : (
+      )}
+      {(!showPreview || !isReady) && (
         <div className="absolute inset-0 z-0">
           <div
             className="w-full h-full bg-cover bg-center opacity-80"
@@ -343,7 +351,8 @@ const Snapshot: React.FC = () => {
           <button
             type="button"
             onClick={switchCamera}
-            disabled={useMockCamera}
+            aria-label={t('snapshot.switchCamera')}
+            disabled={!showPreview || !isReady}
             className="ios-pressable ios-icon-button ios-secondary-button flex h-10 w-10 items-center justify-center text-white disabled:opacity-50"
           >
             <FlipHorizontal2 size={24} />
@@ -352,7 +361,7 @@ const Snapshot: React.FC = () => {
 
         {cameraError && (
           <div className="mx-4 mt-4 bg-red-500/20 backdrop-blur-md border border-red-500/30 rounded-2xl px-4 py-3">
-            <p className="text-red-100 text-sm text-center">{cameraError}</p>
+            <p className="text-red-100 text-sm text-center">{t('snapshot.cannotGetCamera')}</p>
             <p className="text-red-200 text-xs text-center mt-1">{t('snapshot.switchedToDemo')}</p>
           </div>
         )}
@@ -372,7 +381,7 @@ const Snapshot: React.FC = () => {
                   className="ios-pressable ios-secondary-button flex items-center gap-2 rounded-full px-6 py-3 text-white transition-colors"
                 >
                   <X size={20} />
-                  <span>重拍</span>
+                  <span>{t('snapshot.retake')}</span>
                 </button>
                 <button
                   type="button"
@@ -380,7 +389,7 @@ const Snapshot: React.FC = () => {
                   className="ios-pressable ios-primary-button flex items-center gap-2 rounded-full px-6 py-3 text-white transition-colors"
                 >
                   <Check size={20} />
-                  <span>确认分析</span>
+                  <span>{t('snapshot.confirmAnalysis')}</span>
                 </button>
               </div>
             </div>
@@ -444,7 +453,7 @@ const Snapshot: React.FC = () => {
             <button
               type="button"
               onClick={capturedPhoto ? undefined : handleCapture}
-              disabled={!!capturedPhoto}
+              disabled={!!capturedPhoto || isScanning}
               className="ios-pressable relative group cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               aria-label={capturedPhoto ? t('snapshot.photoReady') : t('snapshot.takePhoto')}
               data-testid="snapshot-capture-button"

@@ -1,6 +1,6 @@
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -8,11 +8,25 @@ import { fileURLToPath } from 'node:url';
 
 const HOST = '127.0.0.1';
 const CANVAS_SERVER_ENTRY = fileURLToPath(
-  new URL('../../packages/trix-canvas-service/server.js', import.meta.url),
+  process.env.TRIX_TEST_PACKAGED === '1'
+    ? new URL('../../skills/trix-canvas-skill/assets/canvas-service/server.js', import.meta.url)
+    : new URL('../../packages/trix-canvas-service/server.js', import.meta.url),
 );
-const FIXTURE_VIDEO_PATH = fileURLToPath(
-  new URL('../../public/videos/role1/idle.mp4', import.meta.url),
-);
+// Use one second of silent, solid color. Tests shouldn't depend on a
+// specific character's media, the checkout size or optional Git LFS assets.
+function createFixtureVideo() {
+  const dir = mkdtempSync(join(tmpdir(), 'trix-canvas-video-'));
+  try {
+    const file = join(dir, 'fixture.mp4');
+    execFileSync('ffmpeg', [
+      '-v', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=64x64:r=8:d=1',
+      '-an', '-c:v', 'libx264', '-threads', '1', '-pix_fmt', 'yuv420p', file,
+    ]);
+    return readFileSync(file);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
 export const FIXTURE_IMAGE_BUFFER = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+XnV0AAAAASUVORK5CYII=',
@@ -55,7 +69,7 @@ export async function waitForOk(baseUrl, endpoint = '/health', attempts = 300, d
 
 async function createMockAiServer(mockAiPort, mockAiUrl) {
   const tasks = new Map();
-  const videoBytes = readFileSync(FIXTURE_VIDEO_PATH);
+  const videoBytes = createFixtureVideo();
 
   const server = createHttpServer(async (req, res) => {
     const url = new URL(req.url, mockAiUrl);

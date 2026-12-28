@@ -1,3 +1,4 @@
+import { PYTHON_EXE } from '../helpers/python.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -12,7 +13,7 @@ const SCRIPTS_ESCAPED = SCRIPTS_DIR.replace(/\\/g, '\\\\');
 
 async function runPythonAsync(args, options = {}) {
   return await new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn('D:/python/python.exe', args, options);
+    const child = spawn(PYTHON_EXE, args, options);
     let stdout = '';
     let stderr = '';
 

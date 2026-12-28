@@ -1101,7 +1101,7 @@
 "study.room.default.name" = "Study Room";
 "study.room.error.login.required" = "Please sign in first.";
 "study.room.error.state.sync" = "The room was created, but the latest room state could not be synced.";
-"study.room.error.invalid.code" = "Enter a valid 6-character room code.";
+"study.room.error.invalid.code" = "Enter the full ROOM_ code or a legacy 6-character code.";
 "study.room.error.friend.room.unavailable" = "This friend doesn't currently have a joinable room.";
 
 // MARK: - Study Statistics Additional
@@ -1474,3 +1474,17 @@
 "error.clawbot.not.paired" = "Not paired with any device";
 "error.session.refreshing" = "Refreshing session...";
 "error.session.logging.out" = "Logging out...";
+"study.room.error.not.found" = "Study room not found";
+"study.room.error.full" = "This study room is full";
+"study.room.error.leave.first" = "Leave the current room before joining another.";
+"study.room.error.busy" = "A room update is in progress.";
+"study.room.error.invalid.state" = "Refresh the room and try again.";
+"study.room.remaining" = "Time left";
+"study.room.action.next" = "Start next session";
+"study.room.reload" = "Refresh rooms";
+"study.points.reward.description" = "Studied for %d minutes";
+"study.timer.focus.time" = "Focus time";
+"study.timer.pause" = "Pause";
+"study.timer.resume" = "Resume";
+"study.timer.start" = "Start";
+"study.timer.settings" = "Timer settings";

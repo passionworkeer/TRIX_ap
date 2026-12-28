@@ -62,6 +62,8 @@ export interface Diagnosis {
 // ─── State ─────────────────────────────────────────────────────────────────
 
 let gatewayProcess: ChildProcess | null = null;
+let gatewayStart: Promise<void> | null = null;
+let gatewayRevision = 0;
 
 // In-memory ring buffer for gateway stdout/stderr
 const LOG_BUFFER: string[] = [];
@@ -208,7 +210,7 @@ async function checkPortListening(targetPort: number): Promise<{ ok: boolean; pi
 
 // ─── Layer 2: HTTP Check ──────────────────────────────────────────────────
 
-async function checkHttpHealth(): Promise<{ ok: boolean; statusCode?: number; latencyMs?: number }> {
+async function checkHttpHealth(timeoutMs = 5000): Promise<{ ok: boolean; statusCode?: number; latencyMs?: number }> {
   const start = Date.now();
   return new Promise((resolve) => {
     const req = http.get(`${GATEWAY_URL}/health`, (res) => {
@@ -217,7 +219,7 @@ async function checkHttpHealth(): Promise<{ ok: boolean; statusCode?: number; la
     });
     req.on('error', () => resolve({ ok: false }));
     req.on('timeout', () => { req.destroy(); resolve({ ok: false }); });
-    req.setTimeout(5000);
+    req.setTimeout(timeoutMs);
   });
 }
 
@@ -496,40 +498,28 @@ export function getGatewayLogs(opts?: { lines?: number }): string[] {
 
 // ─── Original Gateway API (backward compatible) ─────────────────────────────
 
-function isPortInUse(_port: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    const req = http.get(`${GATEWAY_URL}/health`, (res) => {
-      resolve(res.statusCode === 200);
-    });
-    req.on('error', () => resolve(false));
-    req.setTimeout(2000, () => {
-      req.destroy();
-      resolve(false);
-    });
-  });
-}
-
-async function waitForGateway(maxWaitMs = 15000): Promise<void> {
+async function waitForGateway(owner: ChildProcess, maxWaitMs = 15000): Promise<void> {
   const start = Date.now();
-  while (Date.now() - start < maxWaitMs) {
-    try {
-      if (await isPortInUse(GATEWAY_PORT)) {
-        log.info('Gateway is ready');
-        return;
-      }
-    } catch { /* ignore */ }
-    await new Promise((r) => setTimeout(r, 1000));
+  while (Date.now() - start < maxWaitMs && gatewayProcess === owner) {
+    if ((await checkHttpHealth(2000)).ok && gatewayProcess === owner) return;
+    if (gatewayProcess === owner) await new Promise(resolve => setTimeout(resolve, 1000));
   }
-  throw new Error('Gateway did not start in time');
+  throw new Error(gatewayProcess === owner ? 'Gateway did not start in time' : 'Gateway stopped before becoming ready');
 }
 
-export async function startGateway(): Promise<void> {
-  if (gatewayProcess) {
-    log.info('Gateway already running');
-    return;
-  }
+export function startGateway(): Promise<void> {
+  if (gatewayStart) return gatewayStart;
+  if (gatewayProcess) return Promise.resolve();
+  const startup = launchGateway(gatewayRevision).finally(() => {
+    if (gatewayStart === startup) gatewayStart = null;
+  });
+  gatewayStart = startup;
+  return startup;
+}
 
-  const inUse = await isPortInUse(GATEWAY_PORT);
+async function launchGateway(revision: number): Promise<void> {
+  const inUse = (await checkHttpHealth(2000)).ok;
+  if (revision !== gatewayRevision) return;
   if (inUse) {
     log.info('Gateway already running on port', GATEWAY_PORT);
     return;
@@ -543,7 +533,7 @@ export async function startGateway(): Promise<void> {
   const cmd = localBinExists ? openclawBin : (process.platform === 'win32' ? 'openclaw.cmd' : 'openclaw');
   const args = ['gateway', '--port', String(GATEWAY_PORT)];
 
-  gatewayProcess = spawn(cmd, args, {
+  const child = spawn(cmd, args, {
     detached: false,
     stdio: ['ignore', 'pipe', 'pipe'],
     env: {
@@ -553,7 +543,8 @@ export async function startGateway(): Promise<void> {
     },
   });
 
-  gatewayProcess.stdout?.on('data', (data) => {
+  gatewayProcess = child;
+  child.stdout?.on('data', (data) => {
     const msg = data.toString().trim();
     if (msg) {
       log.info('[gateway]', msg);
@@ -562,7 +553,7 @@ export async function startGateway(): Promise<void> {
     }
   });
 
-  gatewayProcess.stderr?.on('data', (data) => {
+  child.stderr?.on('data', (data) => {
     const msg = data.toString().trim();
     if (msg) {
       log.warn('[gateway:err]', msg);
@@ -571,44 +562,39 @@ export async function startGateway(): Promise<void> {
     }
   });
 
-  gatewayProcess.on('close', (code) => {
+  child.on('close', (code) => {
+    if (gatewayProcess !== child) return;
     log.info('Gateway process exited with code:', code);
     gatewayProcess = null;
     clearCache('gateway-health');
   });
 
-  gatewayProcess.on('error', (err) => {
+  child.on('error', (err) => {
+    if (gatewayProcess !== child) return;
     log.error('Gateway process error:', err);
     gatewayProcess = null;
     clearCache('gateway-health');
   });
 
   try {
-    await waitForGateway();
+    await waitForGateway(child);
     log.info('Gateway started successfully');
   } catch (err) {
+    if (gatewayProcess === child) await stopGateway();
     log.error('Gateway failed to start:', err);
     throw err;
   }
 }
 
 export async function stopGateway(): Promise<void> {
-  if (gatewayProcess) {
-    log.info('Stopping gateway...');
-    gatewayProcess.kill('SIGTERM');
-    gatewayProcess = null;
-  }
-
-  if (process.platform === 'win32') {
-    try {
-      await execAsync(`netstat -ano | findstr :${GATEWAY_PORT}`, { shell: 'cmd.exe' });
-      await execAsync(
-        `for /f "tokens=5" %a in ('netstat -ano ^| findstr :${GATEWAY_PORT}') do taskkill /F /PID %a`,
-        { shell: 'cmd.exe' }
-      );
-    } catch { /* not found */ }
-  }
+  // A listener on this port may belong to a separately managed installation.
+  // Stop only the process created by this desktop client.
+  gatewayRevision++;
+  gatewayStart = null;
+  const child = gatewayProcess;
+  gatewayProcess = null;
   clearCache('gateway-health');
+  if (child) child.kill('SIGTERM');
 }
 
 export async function getGatewayStatus(): Promise<{
@@ -618,7 +604,7 @@ export async function getGatewayStatus(): Promise<{
   url?: string;
   error?: string;
 }> {
-  const inUse = await isPortInUse(GATEWAY_PORT);
+  const inUse = (await checkHttpHealth(2000)).ok;
   if (inUse) {
     return { running: true, port: GATEWAY_PORT, pid: gatewayProcess?.pid, url: GATEWAY_URL };
   }
@@ -628,9 +614,11 @@ export async function getGatewayStatus(): Promise<{
 export async function restartGateway(): Promise<void> {
   log.info('Restarting gateway...');
   clearCache('gateway-health');
-  await stopGateway();
+  const stopped = stopGateway();
+  const revision = gatewayRevision;
+  await stopped;
   await new Promise((r) => setTimeout(r, 2000));
-  await startGateway();
+  if (revision === gatewayRevision) await startGateway();
 }
 
 // ─── WebSocket RPC Client (mirrors Mission Control approach) ─────────────────

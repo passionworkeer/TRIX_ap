@@ -12,6 +12,14 @@ allowed-tools: Bash, Read, Glob
 - **Python**: `python3`
 - **Node.js**: `node`（启动 Canvas 服务用）
 
+## 保留旧项目
+
+升级前停止服务，将整个运行目录备份到安装位置之外。旧版默认把项目保存在技能目录的 `runtime/data/`，也可能使用 `TRIX_CANVAS_RUNTIME_DIR` 下的 `data/` 或单独配置的 `CANVAS_DATA_DIR`。不要在唯一副本上运行导入或覆盖安装。
+
+安装器发现已有 `runtime/`、服务数据、导出或本地配置时会中止，原目录继续保留。可将新版本安装到另一工作区。普通代码升级会在工作区的 `.trix-canvas-backups/` 中保留之前的技能目录。依赖按目标机器上的 Node 版本安装，启动前会实测内存 SQLite 能否打开。
+
+若旧项目仍是 JSON，请从完整备份另建离线副本，再按[数据升级步骤](assets/canvas-service/README.md)运行 `node assets/canvas-service/migrate.js --backup-dir /offline/canvas-work/data`。已有 SQLite 无需导入。核对完成后用 `CANVAS_DATA_DIR` 指定整个数据目录。
+
 ## 安装到 OpenClaw
 
 ```bash
